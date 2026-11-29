@@ -45,6 +45,7 @@ object QrCodeEngine {
  */
 class QrImageAnalyzer(
     private val onQrDetected: (String) -> Unit,
+    private val onFrameHeartbeat: () -> Unit = {},
 ) : ImageAnalysis.Analyzer {
     private val reader = QRCodeReader()
     private val hints = mapOf(
@@ -55,9 +56,15 @@ class QrImageAnalyzer(
     private var yScratch: ByteArray = ByteArray(0)
     @Volatile
     private var delivered = false
+    @Volatile
+    private var notifiedFrame = false
 
     override fun analyze(image: ImageProxy) {
         try {
+            if (!notifiedFrame) {
+                notifiedFrame = true
+                onFrameHeartbeat()
+            }
             if (delivered) return
             val yPlane = image.planes.firstOrNull() ?: return
             val width = image.width

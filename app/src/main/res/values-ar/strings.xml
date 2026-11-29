@@ -144,4 +144,18 @@
     <string name="save_label">حفظ</string>
     <string name="more_label">المزيد</string>
     <string name="clear_all">مسح الكل</string>
+    <string name="camera_unavailable_hint">الكاميرا مش متاحة أو مشغولة حالياً على الجهاز ده. تقدر تلصق رابط الربط أو تعرض كود QR بتاعك.</string>
+    <string name="paste_qr_action">لصق رابط / كود QR</string>
+    <string name="paste_qr_dialog_title">لصق كود أو رابط الربط</string>
+    <string name="paste_qr_hint">الصق رابط https://…/p#… أو osp1:…</string>
+    <string name="direct_ip_explainer">بتستخدمها فقط لو الرادار والـ QR معرفوش يتصلوا تلقائي على نفس الواي فاي. شوف الرقم المكتوب تحت كود QR على موبايل المستلم (مثلاً 192.168.1.15:37579) واكتبه هنا.</string>
+    <string name="your_wifi_ip_label">عنوان Wi-Fi لجهازك: %1$s</string>
+    <string name="grant_read_access_btn">تصفح داخل التطبيق (منح القراءة)</string>
+    <string name="system_picker_fallback">منتقي النظام</string>
+    <string name="system_picker_unavailable">تعذر فتح منتقي الملفات على هذا الجهاز. استخدم المتصفح المدمج.</string>
+    <string name="folder_empty_msg">لا توجد ملفات في هذا المجلد.</string>
+    <string name="up_folder">أعلى</string>
+    <string name="send_this_folder">إرسال المجلد</string>
+    <string name="browse_storage_files">تصفح ملفات الجهاز</string>
+    <string name="browse_storage_desc">افتح Download و Pictures و DCIM والمجلدات جوه زيتا شير</string>
 </resources>

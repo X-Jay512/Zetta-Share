@@ -72,6 +72,17 @@ object PermissionHelper {
     fun legacyWritePermissionNameOrNull(): String? =
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) Manifest.permission.WRITE_EXTERNAL_STORAGE else null
 
+    fun hasLegacyStorageReadPermission(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT > 32) return false
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_EXTERNAL_STORAGE,
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun legacyReadPermissionNameOrNull(): String? =
+        if (Build.VERSION.SDK_INT <= 32) Manifest.permission.READ_EXTERNAL_STORAGE else null
+
     fun openWifiPanelOrSettings(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val panelOk = launchAction(context, Settings.Panel.ACTION_WIFI)

@@ -1,16 +1,20 @@
 package com.xjay512.zettashare.media
 
 import android.content.ContentResolver
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.LruCache
 import android.util.Size
+import android.webkit.MimeTypeMap
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.content.IntentCompat
@@ -21,6 +25,7 @@ import dev.offlineshare.protocol.SendSourceItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.io.InputStream
 import java.nio.charset.StandardCharsets
 
@@ -335,9 +340,12 @@ class ThumbnailCache(maxEntries: Int = 32) {
         }
         return withContext(Dispatchers.IO) {
             val bmp: Bitmap? = runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val platformThumb = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && uri.scheme == ContentResolver.SCHEME_CONTENT) {
                     context.contentResolver.loadThumbnail(uri, Size(128, 128), null)
-                } else if (mimeType.startsWith("image/")) {
+                } else {
+                    null
+                }
+                platformThumb ?: if (mimeType.startsWith("image/")) {
                     decodeSampledBitmap(context.contentResolver, uri, 128, 128)
                 } else {
                     null
@@ -367,5 +375,210 @@ class ThumbnailCache(maxEntries: Int = 32) {
             inPreferredConfig = Bitmap.Config.RGB_565
         }
         return resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
+    }
+}
+
+enum class InAppMediaKind {
+    PHOTOS,
+    VIDEOS,
+    AUDIO,
+}
+
+enum class InAppCategoryKind {
+    COMPRESSED,
+    DOCUMENTS,
+    APKS,
+}
+
+data class LocalDirEntry(
+    val file: File,
+    val isDirectory: Boolean,
+    val name: String,
+    val sizeBytes: Long,
+    val childCount: Int,
+)
+
+/**
+ * Play-compliant in-app MediaStore & directory browser so legacy Android (API 24-32) and
+ * ROMs without working DocumentsUI never hang or go black when browsing photos, audio, or folders.
+ */
+object InAppMediaBrowser {
+    fun storageRoot(): File =
+        Environment.getExternalStorageDirectory()
+
+    fun zettaReceivedDir(): File =
+        File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Zetta Share")
+
+    suspend fun queryMedia(context: Context, kind: InAppMediaKind): List<PickedFile> = withContext(Dispatchers.IO) {
+        val (collection, defaultMime) = when (kind) {
+            InAppMediaKind.PHOTOS -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI to "image/jpeg"
+            InAppMediaKind.VIDEOS -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI to "video/mp4"
+            InAppMediaKind.AUDIO -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI to "audio/mpeg"
+        }
+        val projection = arrayOf(
+            MediaStore.MediaColumns._ID,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.SIZE,
+            MediaStore.MediaColumns.MIME_TYPE,
+            MediaStore.MediaColumns.DATE_MODIFIED,
+        )
+        val out = ArrayList<PickedFile>()
+        runCatching {
+            context.contentResolver.query(
+                collection,
+                projection,
+                null,
+                null,
+                "${MediaStore.MediaColumns.DATE_MODIFIED} DESC",
+            )?.use { c ->
+                val idCol = c.getColumnIndex(MediaStore.MediaColumns._ID)
+                val nameCol = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                val sizeCol = c.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                val mimeCol = c.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
+                val dateCol = c.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+                while (c.moveToNext() && out.size < 250) {
+                    val id = if (idCol >= 0) c.getLong(idCol) else continue
+                    val name = if (nameCol >= 0 && !c.isNull(nameCol)) c.getString(nameCol) else "item_$id"
+                    val size = if (sizeCol >= 0 && !c.isNull(sizeCol)) c.getLong(sizeCol) else 0L
+                    val mime = if (mimeCol >= 0 && !c.isNull(mimeCol)) c.getString(mimeCol) else defaultMime
+                    val mtime = if (dateCol >= 0 && !c.isNull(dateCol)) c.getLong(dateCol) * 1000L else 0L
+                    val uri = ContentUris.withAppendedId(collection, id)
+                    out += PickedFile(
+                        uri = uri,
+                        displayName = name,
+                        sizeBytes = size.coerceAtLeast(0L),
+                        mimeType = mime.ifBlank { defaultMime },
+                        mtimeUtcMs = mtime,
+                        fromPhotoPicker = false,
+                        relativePath = name,
+                    )
+                }
+            }
+        }
+        out
+    }
+
+    suspend fun queryCategory(context: Context, category: InAppCategoryKind): List<PickedFile> = withContext(Dispatchers.IO) {
+        val extSet = when (category) {
+            InAppCategoryKind.COMPRESSED -> setOf("zip", "rar", "7z", "tar", "gz", "iso")
+            InAppCategoryKind.DOCUMENTS -> setOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "md")
+            InAppCategoryKind.APKS -> setOf("apk", "xapk", "apks")
+        }
+        val out = ArrayList<PickedFile>()
+        val filesUri = MediaStore.Files.getContentUri("external")
+        val projection = arrayOf(
+            MediaStore.MediaColumns._ID,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.SIZE,
+            MediaStore.MediaColumns.MIME_TYPE,
+            MediaStore.MediaColumns.DATE_MODIFIED,
+        )
+        runCatching {
+            context.contentResolver.query(
+                filesUri,
+                projection,
+                null,
+                null,
+                "${MediaStore.MediaColumns.DATE_MODIFIED} DESC",
+            )?.use { c ->
+                val idCol = c.getColumnIndex(MediaStore.MediaColumns._ID)
+                val nameCol = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                val sizeCol = c.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                val mimeCol = c.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
+                val dateCol = c.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+                while (c.moveToNext() && out.size < 200) {
+                    val name = if (nameCol >= 0 && !c.isNull(nameCol)) c.getString(nameCol) else continue
+                    val ext = name.substringAfterLast('.', "").lowercase()
+                    if (ext !in extSet) continue
+                    val id = if (idCol >= 0) c.getLong(idCol) else continue
+                    val size = if (sizeCol >= 0 && !c.isNull(sizeCol)) c.getLong(sizeCol) else 0L
+                    val mime = if (mimeCol >= 0 && !c.isNull(mimeCol)) c.getString(mimeCol) else guessMime(name)
+                    val mtime = if (dateCol >= 0 && !c.isNull(dateCol)) c.getLong(dateCol) * 1000L else 0L
+                    out += PickedFile(
+                        uri = ContentUris.withAppendedId(filesUri, id),
+                        displayName = name,
+                        sizeBytes = size.coerceAtLeast(0L),
+                        mimeType = mime.ifBlank { "application/octet-stream" },
+                        mtimeUtcMs = mtime,
+                        fromPhotoPicker = false,
+                        relativePath = name,
+                    )
+                }
+            }
+        }
+        if (out.isEmpty()) {
+            // Also scan standard Download / Documents directories directly
+            val scanDirs = listOf(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
+            )
+            for (dir in scanDirs) {
+                if (dir != null && dir.isDirectory && dir.canRead()) {
+                    dir.walkTopDown().maxDepth(3).filter { it.isFile && it.extension.lowercase() in extSet }
+                        .take(100)
+                        .forEach { file -> out += fileToPicked(file, file.name) }
+                }
+            }
+        }
+        out
+    }
+
+    suspend fun listDirectory(dir: File): List<LocalDirEntry> = withContext(Dispatchers.IO) {
+        val children = runCatching { dir.listFiles() }.getOrNull() ?: return@withContext emptyList()
+        children
+            .filter { !it.name.startsWith('.') }
+            .sortedWith(compareByDescending<File> { it.isDirectory }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+            .take(300)
+            .map { child ->
+                LocalDirEntry(
+                    file = child,
+                    isDirectory = child.isDirectory,
+                    name = child.name,
+                    sizeBytes = if (child.isFile) child.length() else 0L,
+                    childCount = if (child.isDirectory) (runCatching { child.list()?.size }.getOrNull() ?: 0) else 0,
+                )
+            }
+    }
+
+    suspend fun collectFolderAsPickedFiles(folder: File): List<PickedFile> = withContext(Dispatchers.IO) {
+        if (!folder.exists()) return@withContext emptyList()
+        if (folder.isFile) return@withContext listOf(fileToPicked(folder, folder.name))
+        val rootName = folder.name.ifBlank { "Folder" }
+        val out = ArrayList<PickedFile>()
+        val queue = ArrayDeque<Pair<File, String>>()
+        queue.add(folder to rootName)
+        var dirs = 0
+        while (queue.isNotEmpty() && dirs < 250 && out.size < 2000) {
+            val (curDir, relPrefix) = queue.removeFirst()
+            dirs++
+            val items = runCatching { curDir.listFiles() }.getOrNull() ?: continue
+            for (entry in items) {
+                if (entry.name.startsWith('.')) continue
+                val childRel = "$relPrefix/${entry.name}"
+                if (entry.isDirectory) {
+                    queue.add(entry to childRel)
+                } else if (entry.isFile) {
+                    out += fileToPicked(entry, childRel)
+                }
+                if (out.size >= 2000) break
+            }
+        }
+        out
+    }
+
+    fun fileToPicked(file: File, relativePath: String = file.name): PickedFile = PickedFile(
+        uri = Uri.fromFile(file),
+        displayName = file.name,
+        sizeBytes = file.length().coerceAtLeast(0L),
+        mimeType = guessMime(file.name),
+        mtimeUtcMs = file.lastModified(),
+        fromPhotoPicker = false,
+        relativePath = relativePath,
+    )
+
+    private fun guessMime(fileName: String): String {
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            ?: "application/octet-stream"
     }
 }

@@ -78,6 +78,7 @@ fun ReceiveScreen(
     var hasNotifPerm by remember { mutableStateOf(PermissionHelper.hasNotificationPermission(context)) }
     var hasCameraPerm by remember { mutableStateOf(PermissionHelper.hasCameraPermission(context)) }
     var showReverseScanner by remember { mutableStateOf(false) }
+    var showPasteQrDialog by remember { mutableStateOf(false) }
     var showPrepareSheet by remember { mutableStateOf(!hasLocalNetPerm) }
     var showWebModeDialog by remember { mutableStateOf(false) }
 
@@ -308,7 +309,12 @@ fun ReceiveScreen(
                                 showReverseScanner = false
                                 controller.connectFromScannedQr(qr, emptyList())
                             },
-                            onCameraError = { showReverseScanner = false },
+                            onCameraError = { /* Keep camera-unavailable fallback UI visible */ },
+                            onPasteQrClick = { showPasteQrDialog = true },
+                            onSwitchToShowQr = {
+                                showReverseScanner = false
+                                if (hasLocalNetPerm) controller.startReceiveHosting(useAppLinkFormat)
+                            },
                         )
                     } else {
                         PermissionRationaleCard(
@@ -316,6 +322,13 @@ fun ReceiveScreen(
                             onRequest = { cameraLauncher.launch(android.Manifest.permission.CAMERA) },
                             onOpenSettings = { PermissionHelper.openAppSettings(context) },
                         )
+                        OutlinedButton(
+                            onClick = { showPasteQrDialog = true },
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(R.string.paste_qr_action))
+                        }
                     }
                     OutlinedButton(
                         onClick = {
@@ -567,6 +580,44 @@ fun ReceiveScreen(
             text = { Text(stringResource(R.string.web_mode_phase5_note)) },
             confirmButton = {
                 TextButton(onClick = { showWebModeDialog = false }) { Text("OK") }
+            },
+        )
+    }
+
+    if (showPasteQrDialog) {
+        var qrTextInput by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showPasteQrDialog = false },
+            title = { Text(stringResource(R.string.paste_qr_dialog_title)) },
+            text = {
+                androidx.compose.material3.OutlinedTextField(
+                    value = qrTextInput,
+                    onValueChange = { qrTextInput = it },
+                    placeholder = { Text(stringResource(R.string.paste_qr_hint)) },
+                    minLines = 2,
+                    maxLines = 4,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val raw = qrTextInput.trim()
+                        if (raw.isNotEmpty()) {
+                            showPasteQrDialog = false
+                            showReverseScanner = false
+                            controller.connectFromScannedQr(raw, emptyList())
+                        }
+                    },
+                    enabled = qrTextInput.isNotBlank(),
+                ) {
+                    Text(stringResource(R.string.connect_button))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPasteQrDialog = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
             },
         )
     }

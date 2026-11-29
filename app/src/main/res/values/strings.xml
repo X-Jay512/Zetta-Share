@@ -144,4 +144,18 @@
     <string name="save_label">Save</string>
     <string name="more_label">More</string>
     <string name="clear_all">Clear All</string>
+    <string name="camera_unavailable_hint">Camera preview is unavailable or busy on this device. You can paste a pairing QR link or show your own QR code.</string>
+    <string name="paste_qr_action">Paste QR / Link</string>
+    <string name="paste_qr_dialog_title">Paste Pairing QR or Link</string>
+    <string name="paste_qr_hint">Paste https://…/p#… or osp1:… text</string>
+    <string name="direct_ip_explainer">Only needed when Radar &amp; QR cannot auto-connect on the same Wi-Fi. On the other phone\'s Receive screen, check the IP:Port shown below its QR code (e.g. 192.168.1.15:37579).</string>
+    <string name="your_wifi_ip_label">Your local Wi-Fi IP: %1$s</string>
+    <string name="grant_read_access_btn">Browse In-App (Grant Read Access)</string>
+    <string name="system_picker_fallback">System Picker</string>
+    <string name="system_picker_unavailable">System file picker could not open on this device. Use the built-in browser instead.</string>
+    <string name="folder_empty_msg">No files found in this folder yet.</string>
+    <string name="up_folder">Up</string>
+    <string name="send_this_folder">Send Folder</string>
+    <string name="browse_storage_files">Browse Storage Files</string>
+    <string name="browse_storage_desc">Explore Download, Pictures, DCIM &amp; folders inside Zetta Share</string>
 </resources>

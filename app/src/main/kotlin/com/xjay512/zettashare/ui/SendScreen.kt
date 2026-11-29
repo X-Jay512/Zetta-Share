@@ -12,7 +12,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -21,7 +20,6 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -37,6 +35,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -57,6 +56,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
@@ -67,6 +67,10 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.xjay512.zettashare.R
 import com.xjay512.zettashare.media.FilePickerHelper
+import com.xjay512.zettashare.media.InAppCategoryKind
+import com.xjay512.zettashare.media.InAppMediaBrowser
+import com.xjay512.zettashare.media.InAppMediaKind
+import com.xjay512.zettashare.media.LocalDirEntry
 import com.xjay512.zettashare.media.PickedFile
 import com.xjay512.zettashare.media.ThumbnailCache
 import com.xjay512.zettashare.nfc.NfcReaderHelper
@@ -80,6 +84,7 @@ import dev.offlineshare.transport.TransportRequirement
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 private enum class SendStage {
     SELECT_FILES,
@@ -89,6 +94,8 @@ private enum class SendStage {
 private enum class FilesSubView {
     ALL,
     CATEGORIES,
+    BROWSER,
+    CATEGORY_LIST,
 }
 
 @Composable
@@ -117,14 +124,26 @@ fun SendScreen(
     }
     var selectedTab by remember(initialTab) { mutableStateOf(initialTab) }
     var filesSubView by remember { mutableStateOf(FilesSubView.ALL) }
+    var currentBrowseDir by remember { mutableStateOf(InAppMediaBrowser.storageRoot()) }
+    var dirEntries by remember { mutableStateOf<List<LocalDirEntry>>(emptyList()) }
+    var activeCategoryTitle by remember { mutableStateOf("") }
+    var categoryResults by remember { mutableStateOf<List<PickedFile>>(emptyList()) }
+
+    var inAppPhotos by remember { mutableStateOf<List<PickedFile>>(emptyList()) }
+    var inAppVideos by remember { mutableStateOf<List<PickedFile>>(emptyList()) }
+    var inAppAudio by remember { mutableStateOf<List<PickedFile>>(emptyList()) }
+
     var showSearchBar by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var showQueueSheet by remember { mutableStateOf(false) }
     var showPrepareSheet by remember { mutableStateOf(false) }
     var showScanner by remember { mutableStateOf(false) }
+    var showPasteQrDialog by remember { mutableStateOf(false) }
     var showManualIpCard by remember { mutableStateOf(false) }
     var inlineTextInput by remember { mutableStateOf("") }
+    var pickerWarning by remember { mutableStateOf<String?>(null) }
 
+    var hasLegacyReadPerm by remember { mutableStateOf(PermissionHelper.hasLegacyStorageReadPermission(context)) }
     var hasCameraPerm by remember { mutableStateOf(PermissionHelper.hasCameraPermission(context)) }
     var hasLocalNetPerm by remember { mutableStateOf(PermissionHelper.hasLocalNetworkPermission(context)) }
     var hasNearbyWifiPerm by remember { mutableStateOf(PermissionHelper.hasNearbyWifiPermission(context)) }
@@ -139,10 +158,44 @@ fun SendScreen(
     var manualPort by remember { mutableStateOf("") }
     var cameraError by remember { mutableStateOf<String?>(null) }
     val thumbCache = remember { ThumbnailCache() }
+    val legacyReadPermName = remember { PermissionHelper.legacyReadPermissionNameOrNull() }
+    val localIps = remember { controller.getLocalIpsSummary() }
+
+    fun togglePicked(file: PickedFile) {
+        pickedFiles = if (pickedFiles.any { it.uri == file.uri }) {
+            pickedFiles.filterNot { it.uri == file.uri }
+        } else {
+            pickedFiles + file
+        }
+    }
+
+    fun reloadInAppIndexes() {
+        hasLegacyReadPerm = PermissionHelper.hasLegacyStorageReadPermission(context)
+        if (hasLegacyReadPerm || legacyReadPermName == null) {
+            scope.launch {
+                inAppPhotos = InAppMediaBrowser.queryMedia(context, InAppMediaKind.PHOTOS)
+                inAppVideos = InAppMediaBrowser.queryMedia(context, InAppMediaKind.VIDEOS)
+                inAppAudio = InAppMediaBrowser.queryMedia(context, InAppMediaKind.AUDIO)
+                if (filesSubView == FilesSubView.BROWSER) {
+                    dirEntries = InAppMediaBrowser.listDirectory(currentBrowseDir)
+                }
+            }
+        }
+    }
 
     LaunchedEffect(initialTab) {
         if (initialTab == HomeFileTab.TEXT) {
             onConsumeOpenText()
+        }
+    }
+
+    LaunchedEffect(hasLegacyReadPerm) {
+        reloadInAppIndexes()
+    }
+
+    LaunchedEffect(currentBrowseDir, filesSubView) {
+        if (filesSubView == FilesSubView.BROWSER) {
+            dirEntries = InAppMediaBrowser.listDirectory(currentBrowseDir)
         }
     }
 
@@ -157,6 +210,7 @@ fun SendScreen(
     }
 
     fun refreshRequirements() {
+        hasLegacyReadPerm = PermissionHelper.hasLegacyStorageReadPermission(context)
         hasCameraPerm = PermissionHelper.hasCameraPermission(context)
         hasLocalNetPerm = PermissionHelper.hasLocalNetworkPermission(context)
         hasNearbyWifiPerm = PermissionHelper.hasNearbyWifiPermission(context)
@@ -207,11 +261,19 @@ fun SendScreen(
         }
     }
 
+    val readPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        hasLegacyReadPerm = granted || PermissionHelper.hasLegacyStorageReadPermission(context)
+        if (hasLegacyReadPerm) {
+            reloadInAppIndexes()
+        }
+    }
+
     val cameraPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         hasCameraPerm = granted
-        if (granted) showScanner = true
     }
 
     val runtimePermLauncher = rememberLauncherForActivityResult(
@@ -224,6 +286,49 @@ fun SendScreen(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { _ ->
         refreshRequirements()
+    }
+
+    fun launchSystemMediaSafe(request: PickVisualMediaRequest) {
+        val unavailableMsg = context.getString(R.string.system_picker_unavailable)
+        runCatching { mediaLauncher.launch(request) }
+            .onFailure { pickerWarning = unavailableMsg }
+    }
+
+    fun launchSystemDocsSafe(mimeTypes: Array<String>) {
+        val unavailableMsg = context.getString(R.string.system_picker_unavailable)
+        runCatching { originalsLauncher.launch(mimeTypes) }
+            .onFailure { pickerWarning = unavailableMsg }
+    }
+
+    fun launchSystemFolderSafe() {
+        val unavailableMsg = context.getString(R.string.system_picker_unavailable)
+        runCatching { folderLauncher.launch(null) }
+            .onFailure { pickerWarning = unavailableMsg }
+    }
+
+    fun openStorageDirectoryInApp(targetDir: File = InAppMediaBrowser.storageRoot()) {
+        pickerWarning = null
+        if (legacyReadPermName != null && !hasLegacyReadPerm) {
+            readPermLauncher.launch(legacyReadPermName)
+            currentBrowseDir = targetDir
+            filesSubView = FilesSubView.BROWSER
+        } else {
+            currentBrowseDir = targetDir
+            filesSubView = FilesSubView.BROWSER
+        }
+    }
+
+    fun openCategoryInApp(kind: InAppCategoryKind, title: String) {
+        pickerWarning = null
+        activeCategoryTitle = title
+        filesSubView = FilesSubView.CATEGORY_LIST
+        if (legacyReadPermName != null && !hasLegacyReadPerm) {
+            readPermLauncher.launch(legacyReadPermName)
+        } else {
+            scope.launch {
+                categoryResults = InAppMediaBrowser.queryCategory(context, kind)
+            }
+        }
     }
 
     LaunchedEffect(hasLocalNetPerm, hasBleScanPerm) {
@@ -262,10 +367,22 @@ fun SendScreen(
         }
     }
 
-    BackHandler(enabled = stage == SendStage.CONNECT || showScanner || showPrepareSheet) {
+    BackHandler(enabled = stage == SendStage.CONNECT || showScanner || showPrepareSheet || filesSubView == FilesSubView.BROWSER || filesSubView == FilesSubView.CATEGORY_LIST) {
         when {
             showScanner -> showScanner = false
             showPrepareSheet -> showPrepareSheet = false
+            stage == SendStage.SELECT_FILES && filesSubView == FilesSubView.BROWSER -> {
+                val rootPath = InAppMediaBrowser.storageRoot().absolutePath
+                val parent = currentBrowseDir.parentFile
+                if (parent != null && currentBrowseDir.absolutePath != rootPath) {
+                    currentBrowseDir = parent
+                } else {
+                    filesSubView = FilesSubView.ALL
+                }
+            }
+            stage == SendStage.SELECT_FILES && filesSubView == FilesSubView.CATEGORY_LIST -> {
+                filesSubView = FilesSubView.CATEGORIES
+            }
             stage == SendStage.CONNECT && !openConnectOnLaunch -> stage = SendStage.SELECT_FILES
             else -> onBack()
         }
@@ -357,7 +474,6 @@ fun SendScreen(
                         )
                     }
 
-                    // Crisp Zapya Horizontal Underline Tabs: Photos | Videos | Audio | Files | Text
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -384,15 +500,34 @@ fun SendScreen(
                 }
             }
 
-            // Tab Body Content
-            val filteredFiles = remember(pickedFiles, searchQuery) {
-                val q = searchQuery.trim()
-                if (q.isEmpty()) pickedFiles
-                else pickedFiles.filter {
+            pickerWarning?.let { warn ->
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = warn,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { pickerWarning = null }) { Text("OK") }
+                    }
+                }
+            }
+
+            val q = searchQuery.trim()
+            fun filterQuery(list: List<PickedFile>): List<PickedFile> =
+                if (q.isEmpty()) list
+                else list.filter {
                     it.displayName.contains(q, ignoreCase = true) ||
                         it.relativePath.contains(q, ignoreCase = true)
                 }
-            }
 
             Box(
                 modifier = Modifier
@@ -401,98 +536,151 @@ fun SendScreen(
             ) {
                 when (selectedTab) {
                     HomeFileTab.PHOTOS -> {
-                        val photoItems = filteredFiles.filter { it.mimeType.startsWith("image/") }
-                        MediaCategoryTabBody(
-                            items = photoItems,
-                            allPickedCount = pickedFiles.size,
+                        val combinedPhotos = remember(inAppPhotos, pickedFiles, q) {
+                            filterQuery((inAppPhotos + pickedFiles.filter { it.mimeType.startsWith("image/") }).distinctBy { it.uri })
+                        }
+                        InAppMediaTabBody(
+                            browseItems = combinedPhotos,
+                            pickedUris = pickedFiles.map { it.uri }.toSet(),
+                            needsLegacyGrant = legacyReadPermName != null && !hasLegacyReadPerm,
                             emptyIcon = ZettaIconKind.PHOTO,
                             emptyColor = ZettaColors.PhotoGreen,
                             promptText = stringResource(R.string.pick_photos_prompt),
-                            actionLabel = stringResource(R.string.pick_photos_btn),
+                            grantLabel = stringResource(R.string.grant_read_access_btn),
+                            systemPickerLabel = stringResource(R.string.pick_photos_btn),
                             thumbnailCache = thumbCache,
-                            onPick = {
-                                mediaLauncher.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-                                )
+                            onGrantRead = { legacyReadPermName?.let { readPermLauncher.launch(it) } },
+                            onLaunchSystemPicker = {
+                                launchSystemMediaSafe(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                             },
-                            onRemove = { item -> pickedFiles = pickedFiles.filterNot { it.uri == item.uri } },
+                            onToggleFile = ::togglePicked,
                         )
                     }
 
                     HomeFileTab.VIDEOS -> {
-                        val videoItems = filteredFiles.filter { it.mimeType.startsWith("video/") }
-                        MediaCategoryTabBody(
-                            items = videoItems,
-                            allPickedCount = pickedFiles.size,
+                        val combinedVideos = remember(inAppVideos, pickedFiles, q) {
+                            filterQuery((inAppVideos + pickedFiles.filter { it.mimeType.startsWith("video/") }).distinctBy { it.uri })
+                        }
+                        InAppMediaTabBody(
+                            browseItems = combinedVideos,
+                            pickedUris = pickedFiles.map { it.uri }.toSet(),
+                            needsLegacyGrant = legacyReadPermName != null && !hasLegacyReadPerm,
                             emptyIcon = ZettaIconKind.VIDEO,
                             emptyColor = ZettaColors.VideoViolet,
                             promptText = stringResource(R.string.pick_videos_prompt),
-                            actionLabel = stringResource(R.string.pick_videos_btn),
+                            grantLabel = stringResource(R.string.grant_read_access_btn),
+                            systemPickerLabel = stringResource(R.string.pick_videos_btn),
                             thumbnailCache = thumbCache,
-                            onPick = {
-                                mediaLauncher.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly),
-                                )
+                            onGrantRead = { legacyReadPermName?.let { readPermLauncher.launch(it) } },
+                            onLaunchSystemPicker = {
+                                launchSystemMediaSafe(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
                             },
-                            onRemove = { item -> pickedFiles = pickedFiles.filterNot { it.uri == item.uri } },
+                            onToggleFile = ::togglePicked,
                         )
                     }
 
                     HomeFileTab.AUDIO -> {
-                        val audioItems = filteredFiles.filter { it.mimeType.startsWith("audio/") }
-                        MediaCategoryTabBody(
-                            items = audioItems,
-                            allPickedCount = pickedFiles.size,
+                        val combinedAudio = remember(inAppAudio, pickedFiles, q) {
+                            filterQuery((inAppAudio + pickedFiles.filter { it.mimeType.startsWith("audio/") }).distinctBy { it.uri })
+                        }
+                        InAppMediaTabBody(
+                            browseItems = combinedAudio,
+                            pickedUris = pickedFiles.map { it.uri }.toSet(),
+                            needsLegacyGrant = legacyReadPermName != null && !hasLegacyReadPerm,
                             emptyIcon = ZettaIconKind.MUSIC_NOTE,
                             emptyColor = ZettaColors.MusicPink,
                             promptText = stringResource(R.string.pick_audio_prompt),
-                            actionLabel = stringResource(R.string.pick_audio_btn),
+                            grantLabel = stringResource(R.string.grant_read_access_btn),
+                            systemPickerLabel = stringResource(R.string.pick_audio_btn),
                             thumbnailCache = thumbCache,
-                            onPick = { originalsLauncher.launch(arrayOf("audio/*")) },
-                            onRemove = { item -> pickedFiles = pickedFiles.filterNot { it.uri == item.uri } },
+                            onGrantRead = { legacyReadPermName?.let { readPermLauncher.launch(it) } },
+                            onLaunchSystemPicker = { launchSystemDocsSafe(arrayOf("audio/*")) },
+                            onToggleFile = ::togglePicked,
                         )
                     }
 
                     HomeFileTab.FILES -> {
                         FilesBrowserTabBody(
                             subView = filesSubView,
-                            onSubViewChange = { filesSubView = it },
+                            onSubViewChange = { target ->
+                                filesSubView = target
+                                if (target == FilesSubView.BROWSER) {
+                                    dirEntries = emptyList()
+                                    openStorageDirectoryInApp(currentBrowseDir)
+                                }
+                            },
                             usedBytes = storageStats.first,
                             totalBytes = storageStats.second,
                             usedFraction = storageStats.third,
-                            queuedDocs = filteredFiles.filterNot {
-                                it.mimeType.startsWith("image/") ||
-                                    it.mimeType.startsWith("video/") ||
-                                    it.mimeType.startsWith("audio/") ||
-                                    it.itemKind == OfferItemKind.TEXT_UTF8 ||
-                                    it.itemKind == OfferItemKind.VCARD
-                            },
+                            currentDir = currentBrowseDir,
+                            dirEntries = dirEntries,
+                            needsLegacyGrant = legacyReadPermName != null && !hasLegacyReadPerm,
+                            pickedUris = pickedFiles.map { it.uri }.toSet(),
+                            activeCategoryTitle = activeCategoryTitle,
+                            categoryItems = filterQuery(categoryResults),
+                            queuedDocs = filterQuery(
+                                pickedFiles.filterNot {
+                                    it.mimeType.startsWith("image/") ||
+                                        it.mimeType.startsWith("video/") ||
+                                        it.mimeType.startsWith("audio/") ||
+                                        it.itemKind == OfferItemKind.TEXT_UTF8 ||
+                                        it.itemKind == OfferItemKind.VCARD
+                                },
+                            ),
                             thumbnailCache = thumbCache,
-                            onPickAnyFiles = { originalsLauncher.launch(arrayOf("*/*")) },
-                            onPickFolder = { folderLauncher.launch(null) },
+                            onGrantRead = { legacyReadPermName?.let { readPermLauncher.launch(it) } },
+                            onOpenStorageBrowser = { openStorageDirectoryInApp(InAppMediaBrowser.storageRoot()) },
+                            onEnterDir = { entry -> openStorageDirectoryInApp(entry.file) },
+                            onUpDir = {
+                                val rootPath = InAppMediaBrowser.storageRoot().absolutePath
+                                val parent = currentBrowseDir.parentFile
+                                if (parent != null && currentBrowseDir.absolutePath != rootPath) {
+                                    currentBrowseDir = parent
+                                } else {
+                                    filesSubView = FilesSubView.ALL
+                                }
+                            },
+                            onSendFolderDirect = { dirFile ->
+                                scope.launch {
+                                    val expanded = InAppMediaBrowser.collectFolderAsPickedFiles(dirFile)
+                                    if (expanded.isNotEmpty()) {
+                                        pickedFiles = (pickedFiles + expanded).distinctBy { it.uri }
+                                    }
+                                }
+                            },
+                            onToggleFile = ::togglePicked,
                             onPickArchives = {
-                                originalsLauncher.launch(
-                                    arrayOf("application/zip", "application/x-rar-compressed", "application/x-7z-compressed", "*/*"),
-                                )
+                                if (legacyReadPermName != null && !hasLegacyReadPerm) {
+                                    readPermLauncher.launch(legacyReadPermName)
+                                } else {
+                                    openCategoryInApp(InAppCategoryKind.COMPRESSED, context.getString(R.string.category_compressed))
+                                }
                             },
                             onPickDocuments = {
-                                originalsLauncher.launch(
-                                    arrayOf("application/pdf", "text/plain", "application/msword", "*/*"),
-                                )
+                                if (legacyReadPermName != null && !hasLegacyReadPerm) {
+                                    readPermLauncher.launch(legacyReadPermName)
+                                } else {
+                                    openCategoryInApp(InAppCategoryKind.DOCUMENTS, context.getString(R.string.category_documents))
+                                }
                             },
-                            onPickMediaAll = {
-                                mediaLauncher.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
-                                )
+                            onPickApks = {
+                                if (legacyReadPermName != null && !hasLegacyReadPerm) {
+                                    readPermLauncher.launch(legacyReadPermName)
+                                } else {
+                                    openCategoryInApp(InAppCategoryKind.APKS, "APK Installers")
+                                }
                             },
-                            onRemove = { item -> pickedFiles = pickedFiles.filterNot { it.uri == item.uri } },
+                            onPickSystemDocs = { launchSystemDocsSafe(arrayOf("*/*")) },
+                            onPickSystemFolder = { launchSystemFolderSafe() },
                         )
                     }
 
                     HomeFileTab.TEXT -> {
-                        val textItems = filteredFiles.filter {
-                            it.itemKind == OfferItemKind.TEXT_UTF8 || it.itemKind == OfferItemKind.VCARD
-                        }
+                        val textItems = filterQuery(
+                            pickedFiles.filter {
+                                it.itemKind == OfferItemKind.TEXT_UTF8 || it.itemKind == OfferItemKind.VCARD
+                            },
+                        )
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -582,7 +770,7 @@ fun SendScreen(
                 }
             }
 
-            // Pinned Zapya Bottom Dock: [v No file selected / N selected]   [SEND]
+            // Pinned Zapya Bottom Dock
             HorizontalDivider(color = MaterialTheme.colorScheme.outline)
             Surface(
                 color = MaterialTheme.colorScheme.surface,
@@ -639,7 +827,7 @@ fun SendScreen(
                                     stage = SendStage.CONNECT
                                 } else {
                                     selectedTab = HomeFileTab.FILES
-                                    originalsLauncher.launch(arrayOf("*/*"))
+                                    openStorageDirectoryInApp(InAppMediaBrowser.storageRoot())
                                 }
                             },
                     ) {
@@ -735,7 +923,6 @@ fun SendScreen(
                         }
                     }
 
-                    // Calm Prepare status badge instead of loud bottom banners
                     Box(
                         modifier = Modifier
                             .size(36.dp)
@@ -858,14 +1045,18 @@ fun SendScreen(
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
                                 Text(
-                                    text = "${stringResource(R.string.show_qr_action)} — ${hostingQr.transportSummary}",
+                                    text = if (hostingQr.reverseMode) {
+                                        "${stringResource(R.string.action_send)} QR • ${hostingQr.transportSummary}"
+                                    } else {
+                                        "${stringResource(R.string.action_receive)} QR • ${hostingQr.transportSummary}"
+                                    },
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.SemiBold,
                                 )
                                 Surface(shape = RoundedCornerShape(14.dp), color = Color.White) {
                                     Image(
                                         bitmap = qrBitmap,
-                                        contentDescription = "Reverse pairing QR code",
+                                        contentDescription = "Pairing QR code",
                                         modifier = Modifier
                                             .padding(10.dp)
                                             .size(200.dp),
@@ -918,23 +1109,49 @@ fun SendScreen(
                                             controller.connectFromScannedQr(qr, pickedFiles)
                                         },
                                         onCameraError = { err ->
-                                            cameraError = err.message ?: "Camera error"
+                                            cameraError = err.message ?: "Camera unavailable"
+                                        },
+                                        onPasteQrClick = { showPasteQrDialog = true },
+                                        onSwitchToShowQr = {
                                             showScanner = false
+                                            if (pickedFiles.isNotEmpty()) {
+                                                controller.startReverseSendHosting(pickedFiles, useAppLinkFormat)
+                                            } else {
+                                                controller.startReceiveHosting(useAppLinkFormat)
+                                            }
                                         },
                                     )
                                     OutlinedButton(
                                         onClick = { showScanner = false },
                                         shape = RoundedCornerShape(999.dp),
-                                        modifier = Modifier.fillMaxWidth(),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = 8.dp),
                                     ) {
                                         Text(stringResource(R.string.action_cancel))
                                     }
                                 } else {
-                                    PermissionRationaleCard(
-                                        rationale = stringResource(R.string.rationale_camera),
-                                        onRequest = { cameraPermLauncher.launch(android.Manifest.permission.CAMERA) },
-                                        onOpenSettings = { PermissionHelper.openAppSettings(context) },
-                                    )
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        PermissionRationaleCard(
+                                            rationale = stringResource(R.string.rationale_camera),
+                                            onRequest = { cameraPermLauncher.launch(android.Manifest.permission.CAMERA) },
+                                            onOpenSettings = { PermissionHelper.openAppSettings(context) },
+                                        )
+                                        OutlinedButton(
+                                            onClick = { showPasteQrDialog = true },
+                                            shape = RoundedCornerShape(999.dp),
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            Text(stringResource(R.string.paste_qr_action))
+                                        }
+                                        OutlinedButton(
+                                            onClick = { showScanner = false },
+                                            shape = RoundedCornerShape(999.dp),
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            Text(stringResource(R.string.action_cancel))
+                                        }
+                                    }
                                 }
                             } else {
                                 RadarSonarCard(
@@ -957,15 +1174,21 @@ fun SendScreen(
                                     nfcSupported = NfcReaderHelper.isHardwareSupported(context),
                                     nfcEnabled = NfcReaderHelper.isNfcEnabled(context),
                                     onScanQr = {
-                                        if (PermissionHelper.hasCameraPermission(context)) {
-                                            hasCameraPerm = true
-                                            showScanner = true
-                                        } else {
+                                        showManualIpCard = false
+                                        val granted = PermissionHelper.hasCameraPermission(context)
+                                        hasCameraPerm = granted
+                                        showScanner = true
+                                        if (!granted) {
                                             cameraPermLauncher.launch(android.Manifest.permission.CAMERA)
                                         }
                                     },
                                     onReverseQr = {
-                                        controller.startReverseSendHosting(pickedFiles, useAppLinkFormat)
+                                        showScanner = false
+                                        if (pickedFiles.isNotEmpty()) {
+                                            controller.startReverseSendHosting(pickedFiles, useAppLinkFormat)
+                                        } else {
+                                            controller.startReceiveHosting(useAppLinkFormat)
+                                        }
                                     },
                                     onNfcAction = {
                                         if (!NfcReaderHelper.isNfcEnabled(context)) {
@@ -1053,7 +1276,7 @@ fun SendScreen(
                                     }
                                 }
 
-                                if (mergedPeers.isEmpty()) {
+                                if (mergedPeers.isEmpty() && !showManualIpCard) {
                                     Surface(
                                         shape = RoundedCornerShape(14.dp),
                                         color = MaterialTheme.colorScheme.surface,
@@ -1100,17 +1323,38 @@ fun SendScreen(
                                     ) {
                                         Column(
                                             modifier = Modifier.padding(14.dp),
-                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(10.dp),
                                         ) {
                                             Text(
                                                 stringResource(R.string.manual_ip_title),
                                                 style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold,
                                             )
+                                            Text(
+                                                text = stringResource(R.string.direct_ip_explainer),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                            Surface(
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                            ) {
+                                                Text(
+                                                    text = stringResource(
+                                                        R.string.your_wifi_ip_label,
+                                                        localIps.firstOrNull() ?: "--",
+                                                    ),
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                                )
+                                            }
                                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                                 OutlinedTextField(
                                                     value = manualIp,
                                                     onValueChange = { manualIp = it },
-                                                    label = { Text("IP (192.168.x.x)") },
+                                                    label = { Text("Peer IP") },
+                                                    placeholder = { Text("192.168.1.15") },
                                                     singleLine = true,
                                                     modifier = Modifier.weight(2f),
                                                 )
@@ -1118,6 +1362,7 @@ fun SendScreen(
                                                     value = manualPort,
                                                     onValueChange = { manualPort = it.filter(Char::isDigit) },
                                                     label = { Text("Port") },
+                                                    placeholder = { Text("37579") },
                                                     singleLine = true,
                                                     modifier = Modifier.weight(1f),
                                                 )
@@ -1125,12 +1370,15 @@ fun SendScreen(
                                             val portNum = manualPort.toIntOrNull()
                                             Button(
                                                 onClick = {
-                                                    if (manualIp.isNotBlank() && portNum != null && portNum in 1..65535) {
-                                                        controller.connectManualAndSend(manualIp, portNum, pickedFiles)
+                                                    if (pickedFiles.isEmpty()) {
+                                                        stage = SendStage.SELECT_FILES
+                                                    } else if (manualIp.isNotBlank() && portNum != null && portNum in 1..65535) {
+                                                        controller.connectManualAndSend(manualIp.trim(), portNum, pickedFiles)
                                                     }
                                                 },
                                                 enabled = manualIp.isNotBlank() && portNum != null && portNum in 1..65535,
                                                 shape = RoundedCornerShape(999.dp),
+                                                colors = ButtonDefaults.buttonColors(containerColor = ZettaColors.RoyalBlue),
                                                 modifier = Modifier.fillMaxWidth(),
                                             ) {
                                                 Text(stringResource(R.string.connect_button))
@@ -1158,6 +1406,44 @@ fun SendScreen(
                 }
             }
         }
+    }
+
+    if (showPasteQrDialog) {
+        var qrInput by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showPasteQrDialog = false },
+            title = { Text(stringResource(R.string.paste_qr_dialog_title)) },
+            text = {
+                OutlinedTextField(
+                    value = qrInput,
+                    onValueChange = { qrInput = it },
+                    placeholder = { Text(stringResource(R.string.paste_qr_hint)) },
+                    minLines = 2,
+                    maxLines = 4,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val raw = qrInput.trim()
+                        if (raw.isNotEmpty()) {
+                            showPasteQrDialog = false
+                            showScanner = false
+                            controller.connectFromScannedQr(raw, pickedFiles)
+                        }
+                    },
+                    enabled = qrInput.isNotBlank(),
+                ) {
+                    Text(stringResource(R.string.connect_button))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPasteQrDialog = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+        )
     }
 
     if (showQueueSheet) {
@@ -1245,18 +1531,21 @@ private fun ZapyaUnderlineTab(
 }
 
 @Composable
-private fun MediaCategoryTabBody(
-    items: List<PickedFile>,
-    allPickedCount: Int,
+private fun InAppMediaTabBody(
+    browseItems: List<PickedFile>,
+    pickedUris: Set<android.net.Uri>,
+    needsLegacyGrant: Boolean,
     emptyIcon: ZettaIconKind,
     emptyColor: Color,
     promptText: String,
-    actionLabel: String,
+    grantLabel: String,
+    systemPickerLabel: String,
     thumbnailCache: ThumbnailCache,
-    onPick: () -> Unit,
-    onRemove: (PickedFile) -> Unit,
+    onGrantRead: () -> Unit,
+    onLaunchSystemPicker: () -> Unit,
+    onToggleFile: (PickedFile) -> Unit,
 ) {
-    if (items.isEmpty()) {
+    if (needsLegacyGrant && browseItems.isEmpty()) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -1265,7 +1554,7 @@ private fun MediaCategoryTabBody(
         ) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Box(
                     modifier = Modifier
@@ -1283,19 +1572,54 @@ private fun MediaCategoryTabBody(
                     textAlign = TextAlign.Center,
                 )
                 Button(
-                    onClick = onPick,
+                    onClick = onGrantRead,
                     shape = RoundedCornerShape(999.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = ZettaColors.AccentCoral),
                     contentPadding = PaddingValues(horizontal = 24.dp, vertical = 10.dp),
                 ) {
-                    Text(actionLabel, fontWeight = FontWeight.SemiBold)
+                    Text(grantLabel, fontWeight = FontWeight.SemiBold)
                 }
-                if (allPickedCount > 0) {
-                    Text(
-                        text = stringResource(R.string.selected_files_summary, allPickedCount, ""),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                OutlinedButton(
+                    onClick = onLaunchSystemPicker,
+                    shape = RoundedCornerShape(999.dp),
+                ) {
+                    Text(stringResource(R.string.system_picker_fallback))
+                }
+            }
+        }
+    } else if (browseItems.isEmpty()) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(72.dp)
+                        .clip(CircleShape)
+                        .background(emptyColor.copy(alpha = 0.13f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    ZettaIcon(kind = emptyIcon, tint = emptyColor, size = 34.dp)
+                }
+                Text(
+                    text = promptText,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+                Button(
+                    onClick = onLaunchSystemPicker,
+                    shape = RoundedCornerShape(999.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = ZettaColors.AccentCoral),
+                    contentPadding = PaddingValues(horizontal = 24.dp, vertical = 10.dp),
+                ) {
+                    Text(systemPickerLabel, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -1303,8 +1627,8 @@ private fun MediaCategoryTabBody(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1312,28 +1636,24 @@ private fun MediaCategoryTabBody(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = stringResource(R.string.selected_files_summary, items.size, formatBytes(items.sumOf { it.sizeBytes })),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
+                    text = "${browseItems.size} items",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Button(
-                    onClick = onPick,
-                    shape = RoundedCornerShape(999.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = ZettaColors.AccentCoral),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-                ) {
-                    Text(actionLabel, style = MaterialTheme.typography.labelMedium)
+                TextButton(onClick = onLaunchSystemPicker) {
+                    Text(stringResource(R.string.system_picker_fallback))
                 }
             }
             LazyColumn(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                items(items, key = { it.uri.toString() }) { item ->
-                    SelectablePickedFileRow(
+                items(browseItems, key = { it.uri.toString() }) { item ->
+                    CheckboxSelectableFileRow(
                         file = item,
+                        checked = item.uri in pickedUris,
                         thumbnailCache = thumbnailCache,
-                        onRemove = { onRemove(item) },
+                        onToggle = { onToggleFile(item) },
                     )
                 }
             }
@@ -1348,14 +1668,25 @@ private fun FilesBrowserTabBody(
     usedBytes: Long,
     totalBytes: Long,
     usedFraction: Float,
+    currentDir: File,
+    dirEntries: List<LocalDirEntry>,
+    needsLegacyGrant: Boolean,
+    pickedUris: Set<android.net.Uri>,
+    activeCategoryTitle: String,
+    categoryItems: List<PickedFile>,
     queuedDocs: List<PickedFile>,
     thumbnailCache: ThumbnailCache,
-    onPickAnyFiles: () -> Unit,
-    onPickFolder: () -> Unit,
+    onGrantRead: () -> Unit,
+    onOpenStorageBrowser: () -> Unit,
+    onEnterDir: (LocalDirEntry) -> Unit,
+    onUpDir: () -> Unit,
+    onSendFolderDirect: (File) -> Unit,
+    onToggleFile: (PickedFile) -> Unit,
     onPickArchives: () -> Unit,
     onPickDocuments: () -> Unit,
-    onPickMediaAll: () -> Unit,
-    onRemove: (PickedFile) -> Unit,
+    onPickApks: () -> Unit,
+    onPickSystemDocs: () -> Unit,
+    onPickSystemFolder: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -1364,7 +1695,6 @@ private fun FilesBrowserTabBody(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Authentic Zapya [ All | Categories ] Segmented Toggle Pill
         Surface(
             shape = RoundedCornerShape(999.dp),
             color = MaterialTheme.colorScheme.surfaceVariant,
@@ -1373,128 +1703,303 @@ private fun FilesBrowserTabBody(
             Row(modifier = Modifier.padding(4.dp)) {
                 SegmentedSubTab(
                     label = stringResource(R.string.tab_all),
-                    selected = subView == FilesSubView.ALL,
+                    selected = subView == FilesSubView.ALL || subView == FilesSubView.BROWSER,
                     onClick = { onSubViewChange(FilesSubView.ALL) },
                     modifier = Modifier.weight(1f),
                 )
                 SegmentedSubTab(
                     label = stringResource(R.string.tab_categories),
-                    selected = subView == FilesSubView.CATEGORIES,
+                    selected = subView == FilesSubView.CATEGORIES || subView == FilesSubView.CATEGORY_LIST,
                     onClick = { onSubViewChange(FilesSubView.CATEGORIES) },
                     modifier = Modifier.weight(1f),
                 )
             }
         }
 
-        if (subView == FilesSubView.ALL) {
-            // Internal Storage card matching zapya_select_files.png
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(onClick = onPickAnyFiles),
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(44.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(ZettaColors.DocAmber),
-                            contentAlignment = Alignment.Center,
+        when (subView) {
+            FilesSubView.ALL -> {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onOpenStorageBrowser),
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            ZettaIcon(ZettaIconKind.FOLDER, tint = Color.White, size = 24.dp)
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = stringResource(R.string.internal_storage_title),
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(ZettaColors.DocAmber),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                ZettaIcon(ZettaIconKind.FOLDER, tint = Color.White, size = 24.dp)
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(R.string.internal_storage_title),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = "${formatBytes(usedBytes)} / ${formatBytes(totalBytes)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            ZettaIcon(
+                                kind = ZettaIconKind.CHEVRON_RIGHT,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                size = 18.dp,
                             )
-                            Text(
-                                text = "${formatBytes(usedBytes)} / ${formatBytes(totalBytes)}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
                         }
-                        ZettaIcon(
-                            kind = ZettaIconKind.CHEVRON_RIGHT,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            size = 18.dp,
+                        LinearProgressIndicator(
+                            progress = { usedFraction },
+                            color = ZettaColors.SkyCyan,
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                            gapSize = 0.dp,
+                            drawStopIndicator = {},
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(999.dp)),
                         )
                     }
-                    LinearProgressIndicator(
-                        progress = { usedFraction },
-                        color = ZettaColors.SkyCyan,
-                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
-                        gapSize = 0.dp,
-                        drawStopIndicator = {},
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(5.dp)
-                            .clip(RoundedCornerShape(999.dp)),
+                }
+
+                ZapyaCategoryRow(
+                    icon = ZettaIconKind.FOLDER,
+                    badgeColor = ZettaColors.MusicPink,
+                    title = stringResource(R.string.browse_storage_files),
+                    subtitle = stringResource(R.string.browse_storage_desc),
+                    onClick = onOpenStorageBrowser,
+                )
+                ZapyaCategoryRow(
+                    icon = ZettaIconKind.FILE_DOC,
+                    badgeColor = ZettaColors.RoyalBlue,
+                    title = stringResource(R.string.system_picker_fallback),
+                    subtitle = stringResource(R.string.category_media_all_desc),
+                    onClick = onPickSystemDocs,
+                )
+            }
+
+            FilesSubView.BROWSER -> {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        OutlinedButton(onClick = onUpDir, shape = RoundedCornerShape(999.dp)) {
+                            Text(stringResource(R.string.up_folder))
+                        }
+                        val dirLabel = if (currentDir.absolutePath == InAppMediaBrowser.storageRoot().absolutePath) {
+                            stringResource(R.string.internal_storage_title)
+                        } else {
+                            currentDir.name.ifBlank { stringResource(R.string.internal_storage_title) }
+                        }
+                        Text(
+                            text = dirLabel,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    TextButton(onClick = onPickSystemFolder) {
+                        Text(stringResource(R.string.system_picker_fallback))
+                    }
+                }
+
+                if (needsLegacyGrant) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(18.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.browse_storage_desc),
+                                style = MaterialTheme.typography.bodyMedium,
+                                textAlign = TextAlign.Center,
+                            )
+                            Button(
+                                onClick = onGrantRead,
+                                shape = RoundedCornerShape(999.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = ZettaColors.AccentCoral),
+                            ) {
+                                Text(stringResource(R.string.grant_read_access_btn))
+                            }
+                        }
+                    }
+                } else if (dirEntries.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.folder_empty_msg),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp),
                     )
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+                            dirEntries.forEachIndexed { idx, entry ->
+                                if (idx > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                                if (entry.isDirectory) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { onEnterDir(entry) }
+                                            .padding(vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(40.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(ZettaColors.DocAmber),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            ZettaIcon(ZettaIconKind.FOLDER, tint = Color.White, size = 22.dp)
+                                        }
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = entry.name,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                text = "${entry.childCount} items",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                        if (entry.childCount > 0) {
+                                            TextButton(onClick = { onSendFolderDirect(entry.file) }) {
+                                                Text(stringResource(R.string.send_this_folder), color = ZettaColors.RoyalBlue)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    val picked = remember(entry.file.absolutePath) {
+                                        InAppMediaBrowser.fileToPicked(entry.file)
+                                    }
+                                    CheckboxSelectableFileRow(
+                                        file = picked,
+                                        checked = picked.uri in pickedUris,
+                                        thumbnailCache = thumbnailCache,
+                                        onToggle = { onToggleFile(picked) },
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
-            ZapyaCategoryRow(
-                icon = ZettaIconKind.FILE_DOC,
-                badgeColor = ZettaColors.RoyalBlue,
-                title = stringResource(R.string.pick_originals),
-                subtitle = stringResource(R.string.category_media_all_desc),
-                onClick = onPickAnyFiles,
-            )
-            ZapyaCategoryRow(
-                icon = ZettaIconKind.FOLDER,
-                badgeColor = ZettaColors.MusicPink,
-                title = stringResource(R.string.pick_folder),
-                subtitle = stringResource(R.string.folder_transfer_card_desc),
-                onClick = onPickFolder,
-            )
-        } else {
-            // Categories matching zapya_select_files_folders.png
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-            ) {
-                Column(modifier = Modifier.padding(horizontal = 14.dp)) {
-                    ZapyaCategoryRow(
-                        icon = ZettaIconKind.ARCHIVE_ZIP,
-                        badgeColor = ZettaColors.RoyalBlue,
-                        title = stringResource(R.string.category_compressed),
-                        subtitle = stringResource(R.string.category_compressed_desc),
-                        onClick = onPickArchives,
+            FilesSubView.CATEGORIES -> {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 14.dp)) {
+                        ZapyaCategoryRow(
+                            icon = ZettaIconKind.ARCHIVE_ZIP,
+                            badgeColor = ZettaColors.RoyalBlue,
+                            title = stringResource(R.string.category_compressed),
+                            subtitle = stringResource(R.string.category_compressed_desc),
+                            onClick = onPickArchives,
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                        ZapyaCategoryRow(
+                            icon = ZettaIconKind.FILE_DOC,
+                            badgeColor = ZettaColors.DocAmber,
+                            title = stringResource(R.string.category_documents),
+                            subtitle = stringResource(R.string.category_documents_desc),
+                            onClick = onPickDocuments,
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                        ZapyaCategoryRow(
+                            icon = ZettaIconKind.PHONE,
+                            badgeColor = ZettaColors.PhotoGreen,
+                            title = "APK Installers",
+                            subtitle = "Android installation packages (.apk)",
+                            onClick = onPickApks,
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                        ZapyaCategoryRow(
+                            icon = ZettaIconKind.FOLDER,
+                            badgeColor = ZettaColors.SkyCyan,
+                            title = stringResource(R.string.category_folder),
+                            subtitle = stringResource(R.string.browse_storage_desc),
+                            onClick = onOpenStorageBrowser,
+                        )
+                    }
+                }
+            }
+
+            FilesSubView.CATEGORY_LIST -> {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = activeCategoryTitle,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
                     )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-                    ZapyaCategoryRow(
-                        icon = ZettaIconKind.FILE_DOC,
-                        badgeColor = ZettaColors.DocAmber,
-                        title = stringResource(R.string.category_documents),
-                        subtitle = stringResource(R.string.category_documents_desc),
-                        onClick = onPickDocuments,
+                    TextButton(onClick = { onSubViewChange(FilesSubView.CATEGORIES) }) {
+                        Text(stringResource(R.string.action_back))
+                    }
+                }
+                if (categoryItems.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.folder_empty_msg),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-                    ZapyaCategoryRow(
-                        icon = ZettaIconKind.PHOTO,
-                        badgeColor = ZettaColors.PhotoGreen,
-                        title = stringResource(R.string.category_media_all),
-                        subtitle = stringResource(R.string.category_media_all_desc),
-                        onClick = onPickMediaAll,
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-                    ZapyaCategoryRow(
-                        icon = ZettaIconKind.FOLDER,
-                        badgeColor = ZettaColors.SkyCyan,
-                        title = stringResource(R.string.category_folder),
-                        subtitle = stringResource(R.string.folder_transfer_card_desc),
-                        onClick = onPickFolder,
-                    )
+                    OutlinedButton(onClick = onPickSystemDocs, shape = RoundedCornerShape(999.dp)) {
+                        Text(stringResource(R.string.system_picker_fallback))
+                    }
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            for (item in categoryItems) {
+                                CheckboxSelectableFileRow(
+                                    file = item,
+                                    checked = item.uri in pickedUris,
+                                    thumbnailCache = thumbnailCache,
+                                    onToggle = { onToggleFile(item) },
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1507,7 +2012,11 @@ private fun FilesBrowserTabBody(
             ) {
                 Column(modifier = Modifier.padding(12.dp)) {
                     Text(
-                        text = stringResource(R.string.selected_files_summary, queuedDocs.size, formatBytes(queuedDocs.sumOf { it.sizeBytes })),
+                        text = stringResource(
+                            R.string.selected_files_summary,
+                            queuedDocs.size,
+                            formatBytes(queuedDocs.sumOf { it.sizeBytes }),
+                        ),
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.padding(bottom = 6.dp),
@@ -1516,12 +2025,35 @@ private fun FilesBrowserTabBody(
                         SelectablePickedFileRow(
                             file = item,
                             thumbnailCache = thumbnailCache,
-                            onRemove = { onRemove(item) },
+                            onRemove = { onToggleFile(item) },
                         )
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CheckboxSelectableFileRow(
+    file: PickedFile,
+    checked: Boolean,
+    thumbnailCache: ThumbnailCache,
+    onToggle: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onToggle),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        PickedFileRow(
+            file = file,
+            thumbnailCache = thumbnailCache,
+            modifier = Modifier.weight(1f),
+        )
+        Checkbox(checked = checked, onCheckedChange = { onToggle() })
     }
 }
 

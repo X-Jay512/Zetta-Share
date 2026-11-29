@@ -233,16 +233,29 @@ fun ZettaIcon(
             }
 
             ZettaIconKind.FOLDER -> {
-                val folder = Path().apply {
-                    moveTo(w * 0.12f, h * 0.24f)
-                    lineTo(w * 0.42f, h * 0.24f)
-                    lineTo(w * 0.50f, h * 0.34f)
-                    lineTo(w * 0.88f, h * 0.34f)
-                    lineTo(w * 0.88f, h * 0.78f)
-                    lineTo(w * 0.12f, h * 0.78f)
+                // Clean Zapya-style rounded folder silhouette with top-left tab & inner fold crease
+                val cr = w * 0.10f
+                val body = Path().apply {
+                    moveTo(w * 0.14f, h * 0.24f)
+                    quadraticTo(w * 0.14f, h * 0.18f, w * 0.21f, h * 0.18f)
+                    lineTo(w * 0.40f, h * 0.18f)
+                    lineTo(w * 0.49f, h * 0.28f)
+                    lineTo(w * 0.80f, h * 0.28f)
+                    quadraticTo(w * 0.87f, h * 0.28f, w * 0.87f, h * 0.35f)
+                    lineTo(w * 0.87f, h * 0.74f)
+                    quadraticTo(w * 0.87f, h * 0.81f, w * 0.80f, h * 0.81f)
+                    lineTo(w * 0.21f, h * 0.81f)
+                    quadraticTo(w * 0.14f, h * 0.81f, w * 0.14f, h * 0.74f)
                     close()
                 }
-                drawPath(folder, color = tint, style = stroke)
+                drawPath(body, color = tint)
+                drawLine(
+                    color = Color.White.copy(alpha = 0.55f),
+                    start = Offset(w * 0.23f, h * 0.39f),
+                    end = Offset(w * 0.78f, h * 0.39f),
+                    strokeWidth = (strokeWidth * 0.8f).coerceAtLeast(1.6f),
+                    cap = StrokeCap.Round,
+                )
             }
 
             ZettaIconKind.ARCHIVE_ZIP -> {
