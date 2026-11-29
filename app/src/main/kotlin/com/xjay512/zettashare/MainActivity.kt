@@ -31,6 +31,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.xjay512.zettashare.media.FilePickerHelper
 import com.xjay512.zettashare.transfer.SessionUiState
 import com.xjay512.zettashare.transfer.ZettaShareAppContainer
@@ -78,7 +79,7 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
 
         setContent {
-            var themeMode by remember { mutableStateOf(ThemeMode.SYSTEM) }
+            val themeMode by controller.themeMode.collectAsStateWithLifecycle()
             ZettaShareTheme(themeMode = themeMode) {
                 ZettaShareRoot(
                     controller = controller,
@@ -86,7 +87,7 @@ class MainActivity : ComponentActivity() {
                     onConsumePendingQr = { deepLinkQr.value = null },
                     shareTrigger = shareTriggerCount.value,
                     themeMode = themeMode,
-                    onThemeModeChange = { themeMode = it },
+                    onThemeModeChange = controller::setThemeMode,
                 )
             }
         }
@@ -141,7 +142,7 @@ private fun ZettaShareRoot(
     onThemeModeChange: (ThemeMode) -> Unit,
 ) {
     var screen by remember { mutableStateOf(AppScreen.HOME) }
-    var useAppLinkFormat by remember { mutableStateOf(true) }
+    val useAppLinkFormat by controller.useAppLinkFormat.collectAsStateWithLifecycle()
     var initialSendTab by remember { mutableStateOf(HomeFileTab.FILES) }
     var openSendConnectDirectly by remember { mutableStateOf(false) }
 
@@ -266,7 +267,7 @@ private fun ZettaShareRoot(
             AppScreen.PROFILE -> SettingsScreen(
                 controller = controller,
                 useAppLinkFormat = useAppLinkFormat,
-                onToggleAppLink = { useAppLinkFormat = it },
+                onToggleAppLink = controller::setUseAppLinkFormat,
                 themeMode = themeMode,
                 onThemeModeChange = onThemeModeChange,
                 onOpenHistory = { screen = AppScreen.HISTORY },

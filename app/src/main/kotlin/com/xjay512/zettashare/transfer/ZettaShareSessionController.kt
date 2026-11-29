@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
+import com.xjay512.zettashare.data.AppSettingsStore
 import com.xjay512.zettashare.data.HistoryDatabase
 import com.xjay512.zettashare.data.TransferHistoryRecord
 import com.xjay512.zettashare.data.TransferRecordItem
@@ -15,6 +16,7 @@ import com.xjay512.zettashare.media.PickedFile
 import com.xjay512.zettashare.media.SavedItemSummary
 import com.xjay512.zettashare.nfc.ActiveNfcBootstrapStore
 import com.xjay512.zettashare.service.TransferForegroundService
+import com.xjay512.zettashare.ui.ThemeMode
 import dev.offlineshare.protocol.BootstrapCandidate
 import dev.offlineshare.protocol.BootstrapCandidateType
 import dev.offlineshare.protocol.BootstrapPayload
@@ -151,6 +153,7 @@ class ZettaShareSessionController(
     private val tokenStore = OneTimeTokenStore()
     private val bufferPool = BufferPool(BufferPool.DEFAULT_BUFFER_BYTES, BufferPool.DEFAULT_POOL_SLOTS)
     private val engine = TransferEngine(bufferPool = bufferPool, progressMinIntervalMs = 200L)
+    private val settingsStore = AppSettingsStore(appContext)
     val historyDb = HistoryDatabase.getInstance(appContext)
     private val fileSaver = MediaStoreFileSaver(appContext, historyDb = historyDb)
 
@@ -178,11 +181,20 @@ class ZettaShareSessionController(
     private val _mergedNearbyPeers = MutableStateFlow<List<MergedNearbyPeer>>(emptyList())
     val mergedNearbyPeers: StateFlow<List<MergedNearbyPeer>> = _mergedNearbyPeers.asStateFlow()
 
-    private val _deviceNickname = MutableStateFlow(Build.MODEL?.takeIf { it.isNotBlank() }?.take(32) ?: "Android")
+    private val _deviceNickname = MutableStateFlow(settingsStore.loadNickname())
     val deviceNickname: StateFlow<String> = _deviceNickname.asStateFlow()
 
-    private val _transportPreference = MutableStateFlow(TransportPreference.AUTO)
+    private val _transportPreference = MutableStateFlow(settingsStore.loadTransportPreference())
     val transportPreference: StateFlow<TransportPreference> = _transportPreference.asStateFlow()
+
+    private val _useAppLinkFormat = MutableStateFlow(settingsStore.loadUseAppLinkFormat())
+    val useAppLinkFormat: StateFlow<Boolean> = _useAppLinkFormat.asStateFlow()
+
+    private val _themeMode = MutableStateFlow(settingsStore.loadThemeMode())
+    val themeMode: StateFlow<ThemeMode> = _themeMode.asStateFlow()
+
+    private val _homeGroupMode = MutableStateFlow(settingsStore.loadHomeGroupMode())
+    val homeGroupMode: StateFlow<Boolean> = _homeGroupMode.asStateFlow()
 
     private val _transferHistory = MutableStateFlow<List<TransferHistoryRecord>>(emptyList())
     val transferHistory: StateFlow<List<TransferHistoryRecord>> = _transferHistory.asStateFlow()
@@ -217,11 +229,28 @@ class ZettaShareSessionController(
         val cleaned = name.trim().take(ProtocolConstants.MAX_BOOTSTRAP_NICKNAME_BYTES)
         if (cleaned.isNotEmpty()) {
             _deviceNickname.value = cleaned
+            settingsStore.saveNickname(cleaned)
         }
     }
 
     fun setTransportPreference(preference: TransportPreference) {
         _transportPreference.value = preference
+        settingsStore.saveTransportPreference(preference)
+    }
+
+    fun setUseAppLinkFormat(enabled: Boolean) {
+        _useAppLinkFormat.value = enabled
+        settingsStore.saveUseAppLinkFormat(enabled)
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        _themeMode.value = mode
+        settingsStore.saveThemeMode(mode)
+    }
+
+    fun setHomeGroupMode(enabled: Boolean) {
+        _homeGroupMode.value = enabled
+        settingsStore.saveHomeGroupMode(enabled)
     }
 
     fun setSharedPreloadFiles(files: List<PickedFile>) {

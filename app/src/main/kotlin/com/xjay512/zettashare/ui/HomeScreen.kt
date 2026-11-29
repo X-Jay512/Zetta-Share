@@ -80,7 +80,7 @@ fun HomeDashboardScreen(
 ) {
     val nearbyPeers by controller.mergedNearbyPeers.collectAsStateWithLifecycle()
     val history by controller.transferHistory.collectAsStateWithLifecycle()
-    var groupMode by remember { mutableStateOf(false) }
+    val groupMode by controller.homeGroupMode.collectAsStateWithLifecycle()
     var showMoreMenu by remember { mutableStateOf(false) }
     var showWebModeHint by remember { mutableStateOf(false) }
 
@@ -218,7 +218,7 @@ fun HomeDashboardScreen(
                     ) {
                         DualActionOrbsCard(
                             groupMode = groupMode,
-                            onToggleMode = { groupMode = !groupMode },
+                            onToggleMode = { controller.setHomeGroupMode(!groupMode) },
                             onPrimaryLeft = { if (groupMode) onReceive() else onSend() },
                             onPrimaryRight = { if (groupMode) onOpenRadarConnect() else onReceive() },
                         )
@@ -253,7 +253,7 @@ fun HomeDashboardScreen(
                 ) {
                     DualActionOrbsCard(
                         groupMode = groupMode,
-                        onToggleMode = { groupMode = !groupMode },
+                        onToggleMode = { controller.setHomeGroupMode(!groupMode) },
                         onPrimaryLeft = { if (groupMode) onReceive() else onSend() },
                         onPrimaryRight = { if (groupMode) onOpenRadarConnect() else onReceive() },
                     )
