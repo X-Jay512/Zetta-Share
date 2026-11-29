@@ -670,7 +670,7 @@ class ZettaShareSessionController(
 
     private fun getOrCreateIdentitySync(): DeviceIdentity {
         identityRef.get()?.let { return it }
-        val created = IdentityManager.getOrCreateIdentity()
+        val created = IdentityManager.getOrCreateIdentity(appContext)
         identityRef.compareAndSet(null, created)
         return identityRef.get()!!
     }

@@ -1,6 +1,7 @@
 package com.xjay512.zettashare.benchmark
 
 import android.content.Context
+import android.util.Log
 import dev.offlineshare.protocol.BufferPool
 import dev.offlineshare.protocol.OfferItem
 import dev.offlineshare.protocol.OfferItemKind
@@ -76,7 +77,7 @@ object BenchmarkRunner {
             val rawSec = measureRawSocketLoopback(chunk)
 
             // 4. Full TLS + OSP/1.0 + SHA-256 pipeline throughput
-            val pipeSec = measureFullPipelineLoopback()
+            val pipeSec = measureFullPipelineLoopback(context)
 
             val mb = SAMPLE_BYTES / (1024.0 * 1024.0)
             val rawMbps = mb / rawSec.coerceAtLeast(0.001)
@@ -122,8 +123,8 @@ object BenchmarkRunner {
         }
     }
 
-    private suspend fun measureFullPipelineLoopback(): Double = withContext(Dispatchers.IO) {
-        val identity = IdentityManager.getOrCreateIdentity()
+    private suspend fun measureFullPipelineLoopback(context: Context): Double = withContext(Dispatchers.IO) {
+        val identity = IdentityManager.getOrCreateIdentity(context)
         val tokenStore = OneTimeTokenStore()
         val issued = tokenStore.issue()
         val pool = BufferPool(CHUNK_BYTES, 4)
@@ -139,56 +140,67 @@ object BenchmarkRunner {
         )
         server.use { srv ->
             val rxJob = async {
-                val accepted = srv.accept() as SSLSocket
-                TlsChannelFactory.wrapAcceptedClientSocket(
-                    rawServerSocket = srv,
-                    accepted = accepted,
-                    transportType = BootstrapCandidateType.LAN_IPV4_TCP,
-                    localCertFingerprintSha256 = identity.fingerprintSha256,
-                    capturedPeerFp = capturedFp,
-                ).use { ch ->
-                    ProtocolHandshake.hostWithToken(ch.input, ch.output, "BenchRx", tokenStore)
-                    engine.receiveBatch(
-                        input = ch.input,
-                        output = ch.output,
-                        sink = object : ReceiveSink {
-                            override fun availableFreeBytes(): Long = Long.MAX_VALUE
-                            override fun openWriter(item: OfferItem) = object : ReceiveWriter {
-                                override fun write(buffer: ByteArray, offset: Int, length: Int) = Unit
-                                override fun commit() = Unit
-                                override fun abort() = Unit
-                                override fun close() = Unit
-                            }
-                        },
-                        confirmOffer = { true },
-                    )
+                try {
+                    val accepted = srv.accept() as SSLSocket
+                    TlsChannelFactory.wrapAcceptedClientSocket(
+                        rawServerSocket = srv,
+                        accepted = accepted,
+                        transportType = BootstrapCandidateType.LAN_IPV4_TCP,
+                        localCertFingerprintSha256 = identity.fingerprintSha256,
+                        capturedPeerFp = capturedFp,
+                    ).use { ch ->
+                        ProtocolHandshake.hostWithToken(ch.input, ch.output, "BenchRx", tokenStore)
+                        engine.receiveBatch(
+                            input = ch.input,
+                            output = ch.output,
+                            sink = object : ReceiveSink {
+                                override fun availableFreeBytes(): Long = Long.MAX_VALUE
+                                override fun openWriter(item: OfferItem) = object : ReceiveWriter {
+                                    override fun write(buffer: ByteArray, offset: Int, length: Int) = Unit
+                                    override fun commit() = Unit
+                                    override fun abort() = Unit
+                                    override fun close() = Unit
+                                }
+                            },
+                            confirmOffer = { true },
+                        )
+                    }
+                } catch (t: Throwable) {
+                    Log.e("ZettaBench", "rxJob failed", t)
+                    throw t
                 }
             }
 
             val start = System.nanoTime()
-            TlsChannelFactory.connect(
-                keyManagers = identity.keyManagerFactory.keyManagers,
-                localCertFingerprintSha256 = identity.fingerprintSha256,
-                transportType = BootstrapCandidateType.LAN_IPV4_TCP,
-                host = "127.0.0.1",
-                port = srv.localPort,
-                timeoutMs = 3_000,
-                trustPolicy = TlsTrustPolicy.PinnedSha256(identity.fingerprintSha256),
-            ).use { ch ->
-                ProtocolHandshake.clientWithToken(ch.input, ch.output, "BenchTx", issued.token)
-                val src = object : SendSourceItem {
-                    override val offerItem = OfferItem(
-                        itemId = 0L,
-                        kind = OfferItemKind.FILE,
-                        relativePath = "bench.bin",
-                        sizeBytes = payload.size.toLong(),
-                        mtimeUtcMs = 0L,
-                        mimeType = "application/octet-stream",
-                    )
+            try {
+                TlsChannelFactory.connect(
+                    keyManagers = identity.keyManagerFactory.keyManagers,
+                    localCertFingerprintSha256 = identity.fingerprintSha256,
+                    transportType = BootstrapCandidateType.LAN_IPV4_TCP,
+                    host = "127.0.0.1",
+                    port = srv.localPort,
+                    timeoutMs = 3_000,
+                    trustPolicy = TlsTrustPolicy.PinnedSha256(identity.fingerprintSha256),
+                ).use { ch ->
+                    ProtocolHandshake.clientWithToken(ch.input, ch.output, "BenchTx", issued.token)
+                    val src = object : SendSourceItem {
+                        override val offerItem = OfferItem(
+                            itemId = 0L,
+                            kind = OfferItemKind.FILE,
+                            relativePath = "bench.bin",
+                            sizeBytes = payload.size.toLong(),
+                            mtimeUtcMs = 0L,
+                            mimeType = "application/octet-stream",
+                        )
 
-                    override fun openInputStream(): InputStream = ByteArrayInputStream(payload)
+                        override fun openInputStream(): InputStream = ByteArrayInputStream(payload)
+                    }
+                    engine.sendBatch(ch.input, ch.output, listOf(src))
                 }
-                engine.sendBatch(ch.input, ch.output, listOf(src))
+            } catch (t: Throwable) {
+                Log.e("ZettaBench", "tx failed", t)
+                rxJob.await()
+                throw t
             }
             rxJob.await()
             (System.nanoTime() - start) / 1_000_000_000.0
