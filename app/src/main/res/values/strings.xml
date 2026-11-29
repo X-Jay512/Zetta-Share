@@ -70,4 +70,16 @@
     <string name="benchmark_title">Performance Benchmark (Debug)</string>
     <string name="run_benchmark">Run Benchmark (16 MB)</string>
     <string name="saved_location_note">Saved safely in Downloads/Zetta Share (never auto-opened).</string>
+    <string name="nfc_service_description">Zetta Share Instant Tap Pairing</string>
+    <string name="nfc_aid_group_description">Zetta Share Peer Bootstrap</string>
+    <string name="nfc_tap_hint">Hold phones back-to-back to pair via NFC</string>
+    <string name="nfc_off_warning">NFC hardware is turned off. Turn on NFC to tap phones together.</string>
+    <string name="open_nfc">Open NFC</string>
+    <string name="nearby_radar_title">Nearby Radar (Wi-Fi + BLE + 6-digit SAS)</string>
+    <string name="rationale_ble_radar">Nearby Bluetooth permission lets Zetta Share find phones offline via Nearby Radar (no location tracking).</string>
+    <string name="open_bluetooth">Bluetooth Settings</string>
+    <string name="connection_doctor_title">Connection Doctor (Diagnostic Export)</string>
+    <string name="connection_doctor_subtitle">Scrubbed report with zero filenames, passphrases, peer names, or secrets</string>
+    <string name="export_diagnostics">View &amp; Export Report</string>
+    <string name="share_report">Share</string>
 </resources>

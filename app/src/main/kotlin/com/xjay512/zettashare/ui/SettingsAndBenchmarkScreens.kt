@@ -1,5 +1,9 @@
 package com.xjay512.zettashare.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -10,6 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.LinearProgressIndicator
@@ -51,10 +56,12 @@ fun SettingsScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     val nickname by controller.deviceNickname.collectAsStateWithLifecycle()
     val transportPreference by controller.transportPreference.collectAsStateWithLifecycle()
     var editingName by remember(nickname) { mutableStateOf(nickname) }
     var showAdvancedTransport by remember { mutableStateOf(false) }
+    var doctorReportPreview by remember { mutableStateOf<String?>(null) }
     val localIps = remember { controller.getLocalIpsSummary() }
 
     Column(
@@ -171,6 +178,23 @@ fun SettingsScreen(
             }
         }
 
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(stringResource(R.string.connection_doctor_title), style = MaterialTheme.typography.titleSmall)
+                Text(
+                    text = stringResource(R.string.connection_doctor_subtitle),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(
+                    onClick = { doctorReportPreview = controller.generateScrubbedConnectionDoctorReport() },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(stringResource(R.string.export_diagnostics))
+                }
+            }
+        }
+
         if (BuildConfig.DEBUG) {
             OutlinedButton(
                 onClick = onOpenBenchmark,
@@ -179,6 +203,61 @@ fun SettingsScreen(
                 Text(stringResource(R.string.benchmark_title))
             }
         }
+    }
+
+    doctorReportPreview?.let { reportText ->
+        var copied by remember(reportText) { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { doctorReportPreview = null },
+            title = { Text(stringResource(R.string.connection_doctor_title)) },
+            text = {
+                Column(modifier = Modifier.height(300.dp).verticalScroll(rememberScrollState())) {
+                    Text(
+                        text = reportText,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_SUBJECT, "Zetta Share Connection Doctor")
+                            putExtra(Intent.EXTRA_TEXT, reportText)
+                        }
+                        runCatching {
+                            context.startActivity(Intent.createChooser(sendIntent, "Share Diagnostics"))
+                        }
+                    },
+                ) {
+                    Text(stringResource(R.string.share_report))
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("Connection Doctor", reportText))
+                            copied = true
+                        },
+                    ) {
+                        Text(
+                            if (copied) {
+                                stringResource(R.string.copied_passphrase)
+                            } else {
+                                stringResource(R.string.copy_text)
+                            },
+                        )
+                    }
+                    TextButton(onClick = { doctorReportPreview = null }) {
+                        Text(stringResource(R.string.action_back))
+                    }
+                }
+            },
+        )
     }
 }
 

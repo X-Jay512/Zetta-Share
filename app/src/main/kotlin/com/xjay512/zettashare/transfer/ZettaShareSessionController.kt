@@ -8,10 +8,12 @@ import com.xjay512.zettashare.data.HistoryDatabase
 import com.xjay512.zettashare.data.TransferHistoryRecord
 import com.xjay512.zettashare.data.TransferRecordItem
 import com.xjay512.zettashare.data.TrustedDeviceRecord
+import com.xjay512.zettashare.diagnostics.ConnectionDoctor
 import com.xjay512.zettashare.media.FilePickerHelper
 import com.xjay512.zettashare.media.MediaStoreFileSaver
 import com.xjay512.zettashare.media.PickedFile
 import com.xjay512.zettashare.media.SavedItemSummary
+import com.xjay512.zettashare.nfc.ActiveNfcBootstrapStore
 import com.xjay512.zettashare.service.TransferForegroundService
 import dev.offlineshare.protocol.BootstrapCandidate
 import dev.offlineshare.protocol.BootstrapCandidateType
@@ -23,6 +25,7 @@ import dev.offlineshare.protocol.ProtocolConstants
 import dev.offlineshare.protocol.ProtocolException
 import dev.offlineshare.protocol.ProtocolHandshake
 import dev.offlineshare.protocol.ProtocolMessage
+import dev.offlineshare.protocol.RadarGattAnnouncement
 import dev.offlineshare.protocol.TransferBatchResult
 import dev.offlineshare.protocol.TransferDirection
 import dev.offlineshare.protocol.TransferEngine
@@ -30,6 +33,7 @@ import dev.offlineshare.protocol.TransferProgress
 import dev.offlineshare.transport.CandidateFailureLog
 import dev.offlineshare.transport.ConnectionManager
 import dev.offlineshare.transport.DeviceIdentity
+import dev.offlineshare.transport.DiscoveredBleRadarPeer
 import dev.offlineshare.transport.DiscoveredLanPeer
 import dev.offlineshare.transport.DuplexChannel
 import dev.offlineshare.transport.HostSnapshot
@@ -37,7 +41,10 @@ import dev.offlineshare.transport.HostingSession
 import dev.offlineshare.transport.IdentityManager
 import dev.offlineshare.transport.LanTcpTransport
 import dev.offlineshare.transport.LocalHotspotTransport
+import dev.offlineshare.transport.MergedNearbyPeer
 import dev.offlineshare.transport.MultiTransportHostHandle
+import dev.offlineshare.transport.NearbyRadarManager
+import dev.offlineshare.transport.RadarHostHandle
 import dev.offlineshare.transport.TlsDuplexChannel
 import dev.offlineshare.transport.TlsTrustPolicy
 import dev.offlineshare.transport.TransportHostUnavailableException
@@ -91,6 +98,8 @@ data class HostQrState(
     val transportSummary: String,
     val expiresInSec: Int,
     val reverseMode: Boolean,
+    val nfcReady: Boolean = false,
+    val radarReady: Boolean = false,
     val missingRequirements: List<TransportRequirement> = emptyList(),
 )
 
@@ -155,12 +164,19 @@ class ZettaShareSessionController(
     private val connectionManager = ConnectionManager(
         listOf(lanTransport, wifiDirectTransport, localHotspotTransport),
     )
+    val radarManager = NearbyRadarManager(appContext)
 
     private val _sessionState = MutableStateFlow<SessionUiState>(SessionUiState.Idle)
     val sessionState: StateFlow<SessionUiState> = _sessionState.asStateFlow()
 
     private val _discoveredPeers = MutableStateFlow<List<DiscoveredLanPeer>>(emptyList())
     val discoveredPeers: StateFlow<List<DiscoveredLanPeer>> = _discoveredPeers.asStateFlow()
+
+    private val _bleRadarPeers = MutableStateFlow<List<DiscoveredBleRadarPeer>>(emptyList())
+    private val _resolvedBleGatt = MutableStateFlow<Map<String, RadarGattAnnouncement>>(emptyMap())
+
+    private val _mergedNearbyPeers = MutableStateFlow<List<MergedNearbyPeer>>(emptyList())
+    val mergedNearbyPeers: StateFlow<List<MergedNearbyPeer>> = _mergedNearbyPeers.asStateFlow()
 
     private val _deviceNickname = MutableStateFlow(Build.MODEL?.takeIf { it.isNotBlank() }?.take(32) ?: "Android")
     val deviceNickname: StateFlow<String> = _deviceNickname.asStateFlow()
@@ -177,9 +193,13 @@ class ZettaShareSessionController(
     private val _sharedPreloadFiles = MutableStateFlow<List<PickedFile>>(emptyList())
     val sharedPreloadFiles: StateFlow<List<PickedFile>> = _sharedPreloadFiles.asStateFlow()
 
+    private val _recentFailureLogs = MutableStateFlow<List<CandidateFailureLog>>(emptyList())
+
     private var activeJob: Job? = null
-    private var discoveryJob: Job? = null
+    private var lanDiscoveryJob: Job? = null
+    private var bleDiscoveryJob: Job? = null
     private var activeHostHandle: MultiTransportHostHandle? = null
+    private var activeRadarHandle: RadarHostHandle? = null
     private var activeChannel: DuplexChannel? = null
 
     private var offerDecision: CompletableDeferred<OfferDecision>? = null
@@ -250,20 +270,59 @@ class ZettaShareSessionController(
         }
     }
 
+    fun startNearbyDiscovery() {
+        startLanDiscovery()
+        startBleRadarScan()
+    }
+
+    fun stopNearbyDiscovery() {
+        stopLanDiscovery()
+        stopBleRadarScan()
+    }
+
     fun startLanDiscovery() {
-        discoveryJob?.cancel()
-        discoveryJob = scope.launch {
+        lanDiscoveryJob?.cancel()
+        lanDiscoveryJob = scope.launch {
             if (!lanTransport.missingRequirements().any { it is TransportRequirement.Permission }) {
                 lanTransport.discoverPeers().collect { peers ->
                     _discoveredPeers.value = peers
+                    recomputeMergedNearbyPeers()
                 }
             }
         }
     }
 
+    fun startBleRadarScan() {
+        bleDiscoveryJob?.cancel()
+        bleDiscoveryJob = scope.launch {
+            if (radarManager.isBleSupported() && radarManager.isBluetoothEnabled()) {
+                radarManager.scanBlePeers().collect { peers ->
+                    _bleRadarPeers.value = peers
+                    recomputeMergedNearbyPeers()
+                }
+            } else {
+                _bleRadarPeers.value = emptyList()
+                recomputeMergedNearbyPeers()
+            }
+        }
+    }
+
     fun stopLanDiscovery() {
-        discoveryJob?.cancel()
-        discoveryJob = null
+        lanDiscoveryJob?.cancel()
+        lanDiscoveryJob = null
+    }
+
+    fun stopBleRadarScan() {
+        bleDiscoveryJob?.cancel()
+        bleDiscoveryJob = null
+    }
+
+    private fun recomputeMergedNearbyPeers() {
+        _mergedNearbyPeers.value = NearbyRadarManager.mergeDiscoveredPeers(
+            lanPeers = _discoveredPeers.value,
+            blePeers = _bleRadarPeers.value,
+            resolvedBleNames = _resolvedBleGatt.value,
+        )
     }
 
     fun checkEnvironmentRequirements(): List<TransportRequirement> =
@@ -272,9 +331,19 @@ class ZettaShareSessionController(
     fun getLocalIpsSummary(): List<String> =
         lanTransport.enumerateLocalIpv4Addresses().mapNotNull { it.hostAddress }
 
+    fun generateScrubbedConnectionDoctorReport(): String =
+        ConnectionDoctor.buildScrubbedReport(
+            context = appContext,
+            connectionManager = connectionManager,
+            radarManager = radarManager,
+            historyDb = historyDb,
+            recentFailureLogs = _recentFailureLogs.value,
+            transportPreference = _transportPreference.value,
+        )
+
     /**
      * Starts multi-transport Receive host (LAN TCP + Wi-Fi Direct / LocalOnlyHotspot),
-     * refreshing QR live as radios bring up candidates.
+     * publishing QR + NFC HCE + BLE Nearby Radar live as candidates arrive.
      */
     fun startReceiveHosting(useAppLinkFormat: Boolean = true) {
         startMultiHostingSession(
@@ -284,8 +353,7 @@ class ZettaShareSessionController(
     }
 
     /**
-     * Reverse QR flow: Sender hosts across available transports and shows live-updating QR;
-     * Receiver scans and connects to pull files.
+     * Reverse QR / NFC / Radar flow: Sender hosts and Receiver connects to pull files.
      */
     fun startReverseSendHosting(files: List<PickedFile>, useAppLinkFormat: Boolean = true) {
         if (files.isEmpty()) return
@@ -344,12 +412,24 @@ class ZettaShareSessionController(
                                     nickname = _deviceNickname.value,
                                     candidates = snap.candidates,
                                 )
+                                ActiveNfcBootstrapStore.publish(payload)
+                                if (activeRadarHandle == null) {
+                                    activeRadarHandle = radarManager.startRadarHost(
+                                        nickname = _deviceNickname.value,
+                                        receiverHosting = !isReverse,
+                                        initialCandidates = snap.candidates,
+                                    )
+                                } else {
+                                    activeRadarHandle?.updateAnnouncement(_deviceNickname.value, snap.candidates)
+                                }
                                 cachedQr = HostQrState(
                                     qrText = payload.encodeQrText(linkPrefix),
                                     endpointLabel = summarizeCandidatesEndpoint(snap.candidates),
                                     transportSummary = snap.activeTransportLabels.joinToString(" + "),
                                     expiresInSec = rem,
                                     reverseMode = isReverse,
+                                    nfcReady = true,
+                                    radarReady = activeRadarHandle != null,
                                     missingRequirements = snap.missingRequirements,
                                 )
                             }
@@ -365,6 +445,9 @@ class ZettaShareSessionController(
                     multi.acceptFirstClient(ttlMs)
                 } finally {
                     countdownJob.cancel()
+                    ActiveNfcBootstrapStore.clear()
+                    runCatching { activeRadarHandle?.close() }
+                    activeRadarHandle = null
                 }
 
                 activeChannel = channel
@@ -392,6 +475,7 @@ class ZettaShareSessionController(
             } catch (_: CancellationException) {
                 _sessionState.value = SessionUiState.Idle
             } catch (e: TransportHostUnavailableException) {
+                _recentFailureLogs.value = e.failureLogs
                 _sessionState.value = SessionUiState.Failed(
                     message = "Could not start hosting on any enabled transport",
                     logs = e.failureLogs,
@@ -408,17 +492,25 @@ class ZettaShareSessionController(
     }
 
     /**
-     * Standard QR flow: Sender scans Receiver's QR (or Reverse QR receiver scans Sender's QR).
+     * Connects from a scanned QR string or NFC tap binary payload using the unified pinned-TLS
+     * + fallback pipeline.
      */
     fun connectFromScannedQr(qrText: String, filesToSendIfSender: List<PickedFile>) {
+        val parsed = runCatching { BootstrapPayload.decodeQrText(qrText) }
+        parsed.onSuccess { connectFromBootstrapPayload(it, filesToSendIfSender) }
+            .onFailure { t ->
+                _sessionState.value = SessionUiState.Failed(t.message ?: "Invalid pairing QR")
+            }
+    }
+
+    fun connectFromBootstrapPayload(payload: BootstrapPayload, filesToSendIfSender: List<PickedFile>) {
         cancelActiveSession()
         activeJob = scope.launch {
             _sessionState.value = SessionUiState.Connecting()
             try {
-                val payload = BootstrapPayload.decodeQrText(qrText)
                 val nowSec = System.currentTimeMillis() / 1000L
                 if (payload.isExpired(nowSec)) {
-                    _sessionState.value = SessionUiState.Failed("QR code expired — refresh on the other phone")
+                    _sessionState.value = SessionUiState.Failed("Pairing code expired — refresh on the other phone")
                     return@launch
                 }
 
@@ -430,20 +522,12 @@ class ZettaShareSessionController(
                         _sessionState.value = SessionUiState.Connecting(displayAttemptLabel(type))
                     },
                     onManualWifiJoinPrompt = { ssid, passphrase ->
-                        val d = CompletableDeferred<Boolean>()
-                        manualWifiDecision = d
-                        _sessionState.value = SessionUiState.AwaitingManualWifiJoin(
-                            PendingManualWifiJoinUi(ssid, passphrase),
-                        )
-                        val proceed = d.await()
-                        if (proceed) {
-                            _sessionState.value = SessionUiState.Connecting("Local Hotspot (Wi-Fi Join)")
-                        }
-                        proceed
+                        awaitManualWifiJoinPrompt(ssid, passphrase)
                     },
                 )
                 val channel = connResult.channel
                 if (channel == null) {
+                    _recentFailureLogs.value = connResult.failureLogs
                     _sessionState.value = SessionUiState.Failed(
                         message = "Could not connect over any available transport",
                         logs = connResult.failureLogs,
@@ -482,7 +566,7 @@ class ZettaShareSessionController(
             } catch (_: CancellationException) {
                 _sessionState.value = SessionUiState.Idle
             } catch (t: Throwable) {
-                _sessionState.value = SessionUiState.Failed(t.message ?: "QR connection failed")
+                _sessionState.value = SessionUiState.Failed(t.message ?: "Connection failed")
             } finally {
                 cleanupHandles()
             }
@@ -490,7 +574,66 @@ class ZettaShareSessionController(
     }
 
     /**
-     * Manual IP:port or LAN Radar connect with commit-then-reveal 6-digit SAS verification.
+     * Connects to a merged Nearby Radar peer (BLE GATT + mDNS fallback) using Commit-Then-Reveal
+     * 6-digit SAS verification over TLS.
+     */
+    fun connectViaNearbyRadar(
+        peer: MergedNearbyPeer,
+        filesToSendIfSender: List<PickedFile>,
+    ) {
+        if (filesToSendIfSender.isEmpty()) return
+        cancelActiveSession()
+        activeJob = scope.launch {
+            _sessionState.value = SessionUiState.Connecting(peer.sourceLabel)
+            try {
+                val blePeer = peer.blePeer
+                val candidates: List<BootstrapCandidate> = if (blePeer != null) {
+                    _sessionState.value = SessionUiState.Connecting("BLE Radar GATT")
+                    val announcement = radarManager.readGattAnnouncement(blePeer)
+                    _resolvedBleGatt.value = _resolvedBleGatt.value + (blePeer.radarIdHex to announcement)
+                    recomputeMergedNearbyPeers()
+                    announcement.candidates
+                } else {
+                    val (ip, port) = peer.lanHostPort
+                        ?: error("Nearby peer missing connection endpoint")
+                    listOf(BootstrapCandidate.LanIpv4Tcp(InetAddress.getByName(ip).address, port))
+                }
+
+                val connResult = connectionManager.connectToCandidates(
+                    candidates = candidates,
+                    trustPolicy = TlsTrustPolicy.SasCapture,
+                    preference = _transportPreference.value,
+                    onAttemptProgress = { type ->
+                        _sessionState.value = SessionUiState.Connecting(displayAttemptLabel(type))
+                    },
+                    onManualWifiJoinPrompt = { ssid, passphrase ->
+                        awaitManualWifiJoinPrompt(ssid, passphrase)
+                    },
+                )
+                val channel = connResult.channel
+                if (channel == null) {
+                    _recentFailureLogs.value = connResult.failureLogs
+                    _sessionState.value = SessionUiState.Failed(
+                        message = "Could not connect to Nearby peer",
+                        logs = connResult.failureLogs,
+                        missingRequirements = connResult.missingRequirements,
+                    )
+                    return@launch
+                }
+                activeChannel = channel
+                runClientSasTransfer(channel, filesToSendIfSender)
+            } catch (_: CancellationException) {
+                _sessionState.value = SessionUiState.Idle
+            } catch (t: Throwable) {
+                _sessionState.value = SessionUiState.Failed(t.message ?: "Radar connection failed")
+            } finally {
+                cleanupHandles()
+            }
+        }
+    }
+
+    /**
+     * Manual IP:port connect with commit-then-reveal 6-digit SAS verification.
      */
     fun connectManualAndSend(hostIp: String, port: Int, files: List<PickedFile>) {
         if (files.isEmpty()) return
@@ -504,33 +647,7 @@ class ZettaShareSessionController(
                     trustPolicy = TlsTrustPolicy.SasCapture,
                 )
                 activeChannel = channel
-                val peerFp = channel.peerCertFingerprintSha256
-                    ?: error("Missing peer cert fingerprint")
-                val peerFpHex = HistoryDatabase.toHex(peerFp)
-
-                withTransferLocks {
-                    val peerIdentity = withContext(Dispatchers.IO) {
-                        ProtocolHandshake.sasInitiator(
-                            input = channel.input,
-                            output = channel.output,
-                            localDeviceName = _deviceNickname.value,
-                            localCertFpSha256 = channel.localCertFingerprintSha256,
-                            peerCertFpSha256 = peerFp,
-                            confirmSasCode = { peerName, code ->
-                                val d = CompletableDeferred<Boolean>()
-                                sasDecision = d
-                                _sessionState.value = SessionUiState.AwaitingSasConfirm(PendingSasUi(peerName, code))
-                                d.await()
-                            },
-                        )
-                    }
-                    sendPickedFilesOverChannel(
-                        channel = channel,
-                        files = files,
-                        peerName = peerIdentity.deviceName,
-                        peerFpHex = peerFpHex,
-                    )
-                }
+                runClientSasTransfer(channel, files)
             } catch (_: CancellationException) {
                 _sessionState.value = SessionUiState.Idle
             } catch (t: Throwable) {
@@ -539,6 +656,47 @@ class ZettaShareSessionController(
                 cleanupHandles()
             }
         }
+    }
+
+    private suspend fun runClientSasTransfer(channel: DuplexChannel, files: List<PickedFile>) {
+        val tls = channel as? TlsDuplexChannel ?: error("TLS channel required for SAS")
+        val peerFp = tls.peerCertFingerprintSha256 ?: error("Missing peer cert fingerprint")
+        val peerFpHex = HistoryDatabase.toHex(peerFp)
+
+        withTransferLocks {
+            val peerIdentity = withContext(Dispatchers.IO) {
+                ProtocolHandshake.sasInitiator(
+                    input = channel.input,
+                    output = channel.output,
+                    localDeviceName = _deviceNickname.value,
+                    localCertFpSha256 = tls.localCertFingerprintSha256,
+                    peerCertFpSha256 = peerFp,
+                    confirmSasCode = { peerName, code ->
+                        val d = CompletableDeferred<Boolean>()
+                        sasDecision = d
+                        _sessionState.value = SessionUiState.AwaitingSasConfirm(PendingSasUi(peerName, code))
+                        d.await()
+                    },
+                )
+            }
+            sendPickedFilesOverChannel(
+                channel = channel,
+                files = files,
+                peerName = peerIdentity.deviceName,
+                peerFpHex = peerFpHex,
+            )
+        }
+    }
+
+    private suspend fun awaitManualWifiJoinPrompt(ssid: String, passphrase: String): Boolean {
+        val d = CompletableDeferred<Boolean>()
+        manualWifiDecision = d
+        _sessionState.value = SessionUiState.AwaitingManualWifiJoin(PendingManualWifiJoinUi(ssid, passphrase))
+        val proceed = d.await()
+        if (proceed) {
+            _sessionState.value = SessionUiState.Connecting("Local Hotspot (Wi-Fi Join)")
+        }
+        return proceed
     }
 
     fun respondToManualWifiJoin(accepted: Boolean) {
@@ -1000,6 +1158,9 @@ class ZettaShareSessionController(
     }
 
     private fun cleanupHandles() {
+        ActiveNfcBootstrapStore.clear()
+        runCatching { activeRadarHandle?.close() }
+        activeRadarHandle = null
         runCatching { activeChannel?.close() }
         activeChannel = null
         runCatching { activeHostHandle?.close() }
@@ -1014,7 +1175,7 @@ class ZettaShareSessionController(
     }
 
     fun release() {
-        stopLanDiscovery()
+        stopNearbyDiscovery()
         cancelActiveSession()
     }
 

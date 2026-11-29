@@ -1,10 +1,12 @@
 package com.xjay512.zettashare.ui
 
+import android.app.Activity
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import com.xjay512.zettashare.nfc.NfcReaderHelper
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -65,9 +67,10 @@ fun SendScreen(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val activity = context as? Activity
     val scope = rememberCoroutineScope()
     val sessionState by controller.sessionState.collectAsStateWithLifecycle()
-    val discoveredPeers by controller.discoveredPeers.collectAsStateWithLifecycle()
+    val mergedPeers by controller.mergedNearbyPeers.collectAsStateWithLifecycle()
     val sharedPreload by controller.sharedPreloadFiles.collectAsStateWithLifecycle()
 
     var pickedFiles by remember { mutableStateOf<List<PickedFile>>(emptyList()) }
@@ -76,6 +79,7 @@ fun SendScreen(
     var hasCameraPerm by remember { mutableStateOf(PermissionHelper.hasCameraPermission(context)) }
     var hasLocalNetPerm by remember { mutableStateOf(PermissionHelper.hasLocalNetworkPermission(context)) }
     var hasNearbyWifiPerm by remember { mutableStateOf(PermissionHelper.hasNearbyWifiPermission(context)) }
+    var hasBleScanPerm by remember { mutableStateOf(PermissionHelper.hasBleScanPermission(context)) }
     var hasNotifPerm by remember { mutableStateOf(PermissionHelper.hasNotificationPermission(context)) }
     var envBlockers by remember {
         mutableStateOf(
@@ -99,9 +103,12 @@ fun SendScreen(
     fun refreshRequirements() {
         hasLocalNetPerm = PermissionHelper.hasLocalNetworkPermission(context)
         hasNearbyWifiPerm = PermissionHelper.hasNearbyWifiPermission(context)
+        hasBleScanPerm = PermissionHelper.hasBleScanPermission(context)
         hasNotifPerm = PermissionHelper.hasNotificationPermission(context)
         envBlockers = controller.checkEnvironmentRequirements().filterNot { it is TransportRequirement.Permission }
-        if (hasLocalNetPerm) controller.startLanDiscovery()
+        if (hasLocalNetPerm || hasBleScanPerm) {
+            controller.startNearbyDiscovery()
+        }
     }
 
     val mediaLauncher = rememberLauncherForActivityResult(
@@ -156,15 +163,36 @@ fun SendScreen(
         refreshRequirements()
     }
 
-    LaunchedEffect(hasLocalNetPerm) {
-        if (hasLocalNetPerm) {
-            controller.startLanDiscovery()
+    val bleScanLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { _ ->
+        refreshRequirements()
+    }
+
+    LaunchedEffect(hasLocalNetPerm, hasBleScanPerm) {
+        controller.startNearbyDiscovery()
+    }
+
+    DisposableEffect(activity, pickedFiles, sessionState) {
+        if (activity != null &&
+            pickedFiles.isNotEmpty() &&
+            sessionState is SessionUiState.Idle &&
+            NfcReaderHelper.isNfcEnabled(context)
+        ) {
+            NfcReaderHelper.enableReader(
+                activity = activity,
+                onPayload = { payload -> controller.connectFromBootstrapPayload(payload, pickedFiles) },
+                onError = { err -> cameraError = err.message ?: "NFC tap failed" },
+            )
+        }
+        onDispose {
+            if (activity != null) NfcReaderHelper.disableReader(activity)
         }
     }
 
     DisposableEffect(Unit) {
         onDispose {
-            controller.stopLanDiscovery()
+            controller.stopNearbyDiscovery()
             if (controller.sessionState.value is SessionUiState.Hosting) {
                 controller.cancelActiveSession()
             }
@@ -404,18 +432,56 @@ fun SendScreen(
                 Text(msg, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }
 
-            if (discoveredPeers.isNotEmpty()) {
+            if (NfcReaderHelper.isHardwareSupported(context)) {
+                if (NfcReaderHelper.isNfcEnabled(context)) {
+                    Text(
+                        text = stringResource(R.string.nfc_tap_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                } else {
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.padding(12.dp).fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.nfc_off_warning),
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = { NfcReaderHelper.openNfcSettings(context) }) {
+                                Text(stringResource(R.string.open_nfc))
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (controller.radarManager.isBleSupported() && !hasBleScanPerm) {
+                PermissionRationaleCard(
+                    rationale = stringResource(R.string.rationale_ble_radar),
+                    onRequest = { bleScanLauncher.launch(PermissionHelper.requiredBleScanPermissions()) },
+                    onOpenSettings = { PermissionHelper.openAppSettings(context) },
+                )
+            }
+
+            if (mergedPeers.isNotEmpty()) {
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(stringResource(R.string.nearby_lan_title), style = MaterialTheme.typography.titleSmall)
-                        for (peer in discoveredPeers) {
+                        Text(stringResource(R.string.nearby_radar_title), style = MaterialTheme.typography.titleSmall)
+                        for (peer in mergedPeers) {
+                            val rssiNote = peer.rssi?.let { r ->
+                                if (r >= -62) " • Very close" else " • ${r}dBm"
+                            }.orEmpty()
                             OutlinedButton(
                                 onClick = {
-                                    controller.connectManualAndSend(peer.hostIp, peer.port, pickedFiles)
+                                    controller.connectViaNearbyRadar(peer, pickedFiles)
                                 },
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Text("${peer.displayName} (${peer.hostIp}:${peer.port} • ${peer.source})")
+                                Text("${peer.displayName} (${peer.sourceLabel}$rssiNote)")
                             }
                         }
                     }

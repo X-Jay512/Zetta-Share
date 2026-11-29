@@ -26,6 +26,18 @@ object PermissionHelper {
     fun isWifiEnabled(context: Context): Boolean =
         NetworkRequirements.isWifiEnabled(context)
 
+    fun hasBleScanPermission(context: Context): Boolean =
+        NetworkRequirements.hasBleScanPermission(context)
+
+    fun hasBleAdvertisePermission(context: Context): Boolean =
+        NetworkRequirements.hasBleAdvertisePermission(context)
+
+    fun requiredBleScanPermissions(): Array<String> =
+        NetworkRequirements.requiredBleScanPermissions()
+
+    fun requiredBleHostPermissions(): Array<String> =
+        NetworkRequirements.requiredBleHostPermissions()
+
     fun isLocationEnabled(context: Context): Boolean =
         NetworkRequirements.isLocationEnabled(context)
 
@@ -86,6 +98,12 @@ object PermissionHelper {
 
     fun openHotspotSettings(context: Context) {
         if (!launchAction(context, Settings.ACTION_WIRELESS_SETTINGS)) {
+            openAppSettings(context)
+        }
+    }
+
+    fun openBluetoothSettings(context: Context) {
+        if (!launchAction(context, Settings.ACTION_BLUETOOTH_SETTINGS)) {
             openAppSettings(context)
         }
     }

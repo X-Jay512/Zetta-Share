@@ -230,6 +230,11 @@ data class BootstrapPayload(
             )
         }
 
+        fun encodeCandidatePublic(candidate: BootstrapCandidate): ByteArray = encodeCandidate(candidate)
+
+        fun decodeCandidatePublic(type: BootstrapCandidateType, data: ByteArray): BootstrapCandidate =
+            decodeCandidate(type, data)
+
         private fun encodeCandidate(candidate: BootstrapCandidate): ByteArray {
             val w = ByteWriter(64)
             when (candidate) {

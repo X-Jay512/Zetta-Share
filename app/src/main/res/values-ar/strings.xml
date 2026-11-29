@@ -70,4 +70,16 @@
     <string name="benchmark_title">اختبار الأداء (Debug)</string>
     <string name="run_benchmark">شغّل الاختبار (16 MB)</string>
     <string name="saved_location_note">اتحفظ بأمان في Downloads/Zetta Share (لا يتم فتح الملفات تلقائياً).</string>
+    <string name="nfc_service_description">الربط الفوري عبر NFC في زيتا شير</string>
+    <string name="nfc_aid_group_description">بيانات ربط زيتا شير</string>
+    <string name="nfc_tap_hint">قرّب ظهر الموبايلين لبعض للربط بالـ NFC</string>
+    <string name="nfc_off_warning">الـ NFC مقفول حالياً. شغّله لو عايز تربط باللمس.</string>
+    <string name="open_nfc">إعدادات NFC</string>
+    <string name="nearby_radar_title">رادار الأجهزة القريبة (واي فاي + بلوتوث + كود 6 أرقام)</string>
+    <string name="rationale_ble_radar">صلاحية البلوتوث القريب تتيح اكتشاف الأجهزة القريبة عبر الرادار بدون إنترنت أو تتبع موقع.</string>
+    <string name="open_bluetooth">إعدادات البلوتوث</string>
+    <string name="connection_doctor_title">دكتور الاتصال (تصدير التشخيص)</string>
+    <string name="connection_doctor_subtitle">تقرير منقّى بدون أي أسماء ملفات أو كلمات سر أو أسماء أجهزة</string>
+    <string name="export_diagnostics">عرض وتصدير التقرير</string>
+    <string name="share_report">مشاركة</string>
 </resources>

@@ -1,7 +1,9 @@
 package com.xjay512.zettashare.ui
 
+import android.app.Activity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import com.xjay512.zettashare.nfc.NfcReaderHelper
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -52,11 +54,13 @@ fun ReceiveScreen(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val activity = context as? Activity
     val sessionState by controller.sessionState.collectAsStateWithLifecycle()
 
     var hasLocalNetPerm by remember { mutableStateOf(PermissionHelper.hasLocalNetworkPermission(context)) }
     var hasNearbyWifiPerm by remember { mutableStateOf(PermissionHelper.hasNearbyWifiPermission(context)) }
     var hasLegacyWritePerm by remember { mutableStateOf(PermissionHelper.hasLegacyStorageWritePermission(context)) }
+    var hasBleHostPerm by remember { mutableStateOf(PermissionHelper.hasBleAdvertisePermission(context)) }
     var hasNotifPerm by remember { mutableStateOf(PermissionHelper.hasNotificationPermission(context)) }
     var hasCameraPerm by remember { mutableStateOf(PermissionHelper.hasCameraPermission(context)) }
     var showReverseScanner by remember { mutableStateOf(false) }
@@ -66,10 +70,18 @@ fun ReceiveScreen(
         hasLocalNetPerm = PermissionHelper.hasLocalNetworkPermission(context)
         hasNearbyWifiPerm = PermissionHelper.hasNearbyWifiPermission(context)
         hasLegacyWritePerm = PermissionHelper.hasLegacyStorageWritePermission(context)
+        hasBleHostPerm = PermissionHelper.hasBleAdvertisePermission(context)
         hasNotifPerm = PermissionHelper.hasNotificationPermission(context)
         if (restartHost && initialScannedQr == null && !showReverseScanner && hasLocalNetPerm) {
             controller.startReceiveHosting(useAppLinkFormat)
         }
+    }
+
+    val bleHostLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { results ->
+        val anyGranted = results.values.any { it }
+        refreshPermsAndHost(restartHost = anyGranted)
     }
 
     val runtimePermLauncher = rememberLauncherForActivityResult(
@@ -90,6 +102,22 @@ fun ReceiveScreen(
             controller.connectFromScannedQr(initialScannedQr, emptyList())
         } else if (hasLocalNetPerm && !showReverseScanner && sessionState is SessionUiState.Idle) {
             controller.startReceiveHosting(useAppLinkFormat)
+        }
+    }
+
+    DisposableEffect(activity, showReverseScanner) {
+        if (activity != null && showReverseScanner && NfcReaderHelper.isNfcEnabled(context)) {
+            NfcReaderHelper.enableReader(
+                activity = activity,
+                onPayload = { payload ->
+                    showReverseScanner = false
+                    controller.connectFromBootstrapPayload(payload, emptyList())
+                },
+                onError = { showReverseScanner = false },
+            )
+        }
+        onDispose {
+            if (activity != null) NfcReaderHelper.disableReader(activity)
         }
     }
 
@@ -161,6 +189,14 @@ fun ReceiveScreen(
             )
         }
 
+        if (controller.radarManager.isBleSupported() && !hasBleHostPerm && PermissionHelper.requiredBleHostPermissions().isNotEmpty()) {
+            PermissionRationaleCard(
+                rationale = stringResource(R.string.rationale_ble_radar),
+                onRequest = { bleHostLauncher.launch(PermissionHelper.requiredBleHostPermissions()) },
+                onOpenSettings = { PermissionHelper.openAppSettings(context) },
+            )
+        }
+
         if (showReverseScanner) {
             if (hasCameraPerm) {
                 QrScannerView(
@@ -222,6 +258,17 @@ fun ReceiveScreen(
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontFamily.Monospace,
                         )
+                        val bootstrapBadges = buildList {
+                            if (hostingQr.nfcReady && NfcReaderHelper.isNfcEnabled(context)) add("NFC Tap Ready")
+                            if (hostingQr.radarReady) add("BLE Radar Active")
+                        }
+                        if (bootstrapBadges.isNotEmpty()) {
+                            Text(
+                                text = bootstrapBadges.joinToString(" • "),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
                         Text(
                             text = "Expires in ${hostingQr.expiresInSec}s",
                             style = MaterialTheme.typography.labelMedium,
