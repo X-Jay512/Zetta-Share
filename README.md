@@ -1,4 +1,4 @@
-# Zetta Share (`com.xjay512.zettashare`)
+# Zetta Share
 
 Ultra-lightweight, offline phone-to-phone file transfer app (`minSdk 24`, `targetSdk 37`, `compileSdk 37`).
 Zero ads, zero trackers, zero GMS/Firebase dependency.
