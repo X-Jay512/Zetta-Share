@@ -1,0 +1,36 @@
+<resources>
+    <string name="app_name">Zetta Share</string>
+    <string name="home_subtitle">Fast offline phone-to-phone sharing</string>
+    <string name="action_send">Send</string>
+    <string name="action_receive">Receive</string>
+    <string name="action_history">History</string>
+    <string name="action_settings">Settings</string>
+    <string name="action_back">Back</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_refresh">Refresh</string>
+    <string name="action_accept">Accept</string>
+    <string name="action_reject">Reject</string>
+    <string name="pick_media">Photos &amp; Videos</string>
+    <string name="pick_originals">Send Originals (Files)</string>
+    <string name="selected_files_summary">%1$d files (%2$s)</string>
+    <string name="scan_qr_button">Scan Receiver QR</string>
+    <string name="reverse_qr_button">Show QR Instead (Reverse)</string>
+    <string name="scan_sender_qr">Scan Sender QR</string>
+    <string name="nearby_lan_title">Same Wi-Fi Devices (mDNS / UDP)</string>
+    <string name="manual_ip_title">Manual IP:Port (6-digit SAS)</string>
+    <string name="connect_button">Connect</string>
+    <string name="receive_no_app_button">Other phone doesn\'t have the app?</string>
+    <string name="web_mode_phase5_note">Browser Web Mode (no app needed on iPhone/PC) arrives in Phase 5.</string>
+    <string name="history_phase3_note">Transfer history and trusted devices (SQLite) arrive in Phase 3.</string>
+    <string name="rationale_local_network">Local network permission lets Zetta Share find and connect to the other phone on the same Wi-Fi.</string>
+    <string name="rationale_camera">Camera permission is only used to scan the pairing QR code.</string>
+    <string name="rationale_storage_legacy">Storage permission lets Zetta Share save received files in Downloads/Zetta Share.</string>
+    <string name="grant_permission">Allow</string>
+    <string name="open_settings">Open Settings</string>
+    <string name="vpn_warning">Active VPN detected — it may block local transfers. Pause VPN if connection fails.</string>
+    <string name="wifi_off_warning">No local Wi-Fi or hotspot IP found. Connect both phones to the same Wi-Fi or hotspot.</string>
+    <string name="slow_lan_suggestion">This Wi-Fi router is slow (&lt; 4 MB/s). Phase 2 will add automatic Wi-Fi Direct switching.</string>
+    <string name="benchmark_title">Performance Benchmark (Debug)</string>
+    <string name="run_benchmark">Run Benchmark (16 MB)</string>
+    <string name="saved_location_note">Saved safely in Downloads/Zetta Share (never auto-opened).</string>
+</resources>

@@ -1,0 +1,36 @@
+<resources>
+    <string name="app_name">زيتا شير</string>
+    <string name="home_subtitle">نقل سريع بين الموبايلات بدون نت</string>
+    <string name="action_send">ابعت</string>
+    <string name="action_receive">استقبل</string>
+    <string name="action_history">السجل</string>
+    <string name="action_settings">الإعدادات</string>
+    <string name="action_back">رجوع</string>
+    <string name="action_cancel">إلغاء</string>
+    <string name="action_refresh">تحديث</string>
+    <string name="action_accept">قبول</string>
+    <string name="action_reject">رفض</string>
+    <string name="pick_media">صور وفيديو</string>
+    <string name="pick_originals">ابعت الأصلي (ملفات)</string>
+    <string name="selected_files_summary">%1$d ملف (%2$s)</string>
+    <string name="scan_qr_button">امسح QR المستلم</string>
+    <string name="reverse_qr_button">اعرض QR بداله (عكسي)</string>
+    <string name="scan_sender_qr">امسح QR المرسل</string>
+    <string name="nearby_lan_title">موبايلات على نفس الـ Wi-Fi</string>
+    <string name="manual_ip_title">اتصال يدوي IP:Port (كود 6 أرقام)</string>
+    <string name="connect_button">اتصل</string>
+    <string name="receive_no_app_button">الطرف التاني معندوش البرنامج؟</string>
+    <string name="web_mode_phase5_note">وضع المتصفح (Web Mode للآيفون واللابتوب بدون برنامج) هيتفعّل في المرحلة 5.</string>
+    <string name="history_phase3_note">سجل النقل والأجهزة الموثوقة (SQLite) هيتفعّل في المرحلة 3.</string>
+    <string name="rationale_local_network">صلاحية الشبكة المحلية مطلوبة عشان نلاقي الموبايل التاني على نفس الواي فاي وننقل عليه.</string>
+    <string name="rationale_camera">الكاميرا بتستخدم بس لقراءة كود QR للربط.</string>
+    <string name="rationale_storage_legacy">صلاحية التخزين لحفظ الملفات المستقبلة في Downloads/Zetta Share.</string>
+    <string name="grant_permission">سماح</string>
+    <string name="open_settings">افتح الإعدادات</string>
+    <string name="vpn_warning">في VPN شغال حالياً — ممكن يمنع الاتصال المحلي. اقفله لو الاتصال فشل.</string>
+    <string name="wifi_off_warning">مفيش شبكة Wi-Fi أو هوتسبوت متصلة. وصّل الموبايلين على نفس الشبكة.</string>
+    <string name="slow_lan_suggestion">الراوتر ده بطيء (&lt; 4 MB/s). في المرحلة 2 هيتوفر تحويل تلقائي لـ Wi-Fi Direct.</string>
+    <string name="benchmark_title">اختبار الأداء (Debug)</string>
+    <string name="run_benchmark">شغّل الاختبار (16 MB)</string>
+    <string name="saved_location_note">اتحفظ بأمان في Downloads/Zetta Share (لا يتم فتح الملفات تلقائياً).</string>
+</resources>

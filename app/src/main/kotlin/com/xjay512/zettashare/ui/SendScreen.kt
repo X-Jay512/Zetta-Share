@@ -1,0 +1,354 @@
+package com.xjay512.zettashare.ui
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.xjay512.zettashare.R
+import com.xjay512.zettashare.media.FilePickerHelper
+import com.xjay512.zettashare.media.PickedFile
+import com.xjay512.zettashare.media.ThumbnailCache
+import com.xjay512.zettashare.platform.PermissionHelper
+import com.xjay512.zettashare.qr.QrCodeEngine
+import com.xjay512.zettashare.transfer.SessionUiState
+import com.xjay512.zettashare.transfer.ZettaShareSessionController
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+@Composable
+fun SendScreen(
+    controller: ZettaShareSessionController,
+    useAppLinkFormat: Boolean,
+    initialScannedQr: String?,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val sessionState by controller.sessionState.collectAsStateWithLifecycle()
+    val discoveredPeers by controller.discoveredPeers.collectAsStateWithLifecycle()
+
+    var pickedFiles by remember { mutableStateOf<List<PickedFile>>(emptyList()) }
+    var showScanner by remember { mutableStateOf(false) }
+    var hasCameraPerm by remember { mutableStateOf(PermissionHelper.hasCameraPermission(context)) }
+    var hasLocalNetPerm by remember { mutableStateOf(PermissionHelper.hasLocalNetworkPermission(context)) }
+    var manualIp by remember { mutableStateOf("") }
+    var manualPort by remember { mutableStateOf("") }
+    var cameraError by remember { mutableStateOf<String?>(null) }
+    val thumbCache = remember { ThumbnailCache() }
+
+    val mediaLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            scope.launch {
+                val resolved = withContext(Dispatchers.IO) {
+                    FilePickerHelper.resolvePickedUris(context, uris, fromPhotoPicker = true)
+                }
+                pickedFiles = (pickedFiles + resolved).distinctBy { it.uri }
+            }
+        }
+    }
+
+    val originalsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            scope.launch {
+                val resolved = withContext(Dispatchers.IO) {
+                    FilePickerHelper.resolvePickedUris(context, uris, fromPhotoPicker = false)
+                }
+                pickedFiles = (pickedFiles + resolved).distinctBy { it.uri }
+            }
+        }
+    }
+
+    val cameraPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        hasCameraPerm = granted
+        if (granted) showScanner = true
+    }
+
+    val localNetPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        hasLocalNetPerm = granted
+        if (granted) controller.startLanDiscovery()
+    }
+
+    LaunchedEffect(hasLocalNetPerm) {
+        if (hasLocalNetPerm) {
+            controller.startLanDiscovery()
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            controller.stopLanDiscovery()
+            controller.cancelActiveSession()
+        }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(stringResource(R.string.action_send), style = MaterialTheme.typography.headlineSmall)
+            TextButton(onClick = onBack) { Text(stringResource(R.string.action_back)) }
+        }
+
+        if (!hasLocalNetPerm) {
+            PermissionRationaleCard(
+                rationale = stringResource(R.string.rationale_local_network),
+                onRequest = {
+                    PermissionHelper.localNetworkPermissionNameOrNull()?.let {
+                        localNetPermLauncher.launch(it)
+                    }
+                },
+                onOpenSettings = { PermissionHelper.openAppSettings(context) },
+            )
+        }
+
+        // Step 1: Pick files
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Button(
+                onClick = {
+                    mediaLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                },
+                modifier = Modifier.weight(1f).height(52.dp),
+            ) {
+                Text(stringResource(R.string.pick_media))
+            }
+            OutlinedButton(
+                onClick = { originalsLauncher.launch(arrayOf("*/*")) },
+                modifier = Modifier.weight(1f).height(52.dp),
+            ) {
+                Text(stringResource(R.string.pick_originals))
+            }
+        }
+
+        if (pickedFiles.isNotEmpty()) {
+            val totalSize = pickedFiles.sumOf { it.sizeBytes }
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.selected_files_summary, pickedFiles.size, formatBytes(totalSize)),
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        TextButton(onClick = { pickedFiles = emptyList() }) {
+                            Text("Clear")
+                        }
+                    }
+                    LazyColumn(modifier = Modifier.height(minOf(180, pickedFiles.size * 58).dp)) {
+                        items(pickedFiles, key = { it.uri }) { f ->
+                            PickedFileRow(file = f, thumbnailCache = thumbCache)
+                        }
+                    }
+                }
+            }
+        }
+
+        if (initialScannedQr != null && pickedFiles.isNotEmpty() && sessionState is SessionUiState.Idle) {
+            Button(
+                onClick = { controller.connectFromScannedQr(initialScannedQr, pickedFiles) },
+                modifier = Modifier.fillMaxWidth().height(54.dp),
+            ) {
+                Text("Send to Scanned QR Link")
+            }
+        }
+
+        SessionStateOverlay(
+            state = sessionState,
+            onRespondSas = controller::respondToSas,
+            onRespondOffer = controller::respondToOffer,
+            onCancel = controller::cancelActiveSession,
+            onResetToIdle = controller::cancelActiveSession,
+        )
+
+        val hostingQr = (sessionState as? SessionUiState.Hosting)?.qr
+        if (hostingQr != null) {
+            val qrBitmap = remember(hostingQr.qrText) { QrCodeEngine.generateQrBitmap(hostingQr.qrText) }
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp).fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("Reverse QR — Receiver scans this", style = MaterialTheme.typography.titleSmall)
+                    Image(
+                        bitmap = qrBitmap,
+                        contentDescription = "Reverse pairing QR code",
+                        modifier = Modifier.size(220.dp),
+                    )
+                    Text(
+                        text = "${hostingQr.endpointLabel} • ${hostingQr.expiresInSec}s",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                    OutlinedButton(onClick = { controller.cancelActiveSession() }) {
+                        Text(stringResource(R.string.action_cancel))
+                    }
+                }
+            }
+        }
+
+        // Step 2: Connect (only when idle & files chosen)
+        if (pickedFiles.isNotEmpty() && sessionState is SessionUiState.Idle) {
+            if (showScanner) {
+                if (hasCameraPerm) {
+                    QrScannerView(
+                        scannerContentDescription = "QR Scanner viewfinder",
+                        onQrDetected = { qr ->
+                            showScanner = false
+                            controller.connectFromScannedQr(qr, pickedFiles)
+                        },
+                        onCameraError = { err ->
+                            cameraError = err.message ?: "Camera error"
+                            showScanner = false
+                        },
+                    )
+                    OutlinedButton(
+                        onClick = { showScanner = false },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(stringResource(R.string.action_cancel))
+                    }
+                } else {
+                    PermissionRationaleCard(
+                        rationale = stringResource(R.string.rationale_camera),
+                        onRequest = { cameraPermLauncher.launch(android.Manifest.permission.CAMERA) },
+                        onOpenSettings = { PermissionHelper.openAppSettings(context) },
+                    )
+                }
+            } else {
+                Button(
+                    onClick = {
+                        if (PermissionHelper.hasCameraPermission(context)) {
+                            hasCameraPerm = true
+                            showScanner = true
+                        } else {
+                            cameraPermLauncher.launch(android.Manifest.permission.CAMERA)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().height(56.dp),
+                ) {
+                    Text(stringResource(R.string.scan_qr_button))
+                }
+
+                OutlinedButton(
+                    onClick = { controller.startReverseSendHosting(pickedFiles, useAppLinkFormat) },
+                    modifier = Modifier.fillMaxWidth().height(50.dp),
+                ) {
+                    Text(stringResource(R.string.reverse_qr_button))
+                }
+            }
+
+            cameraError?.let { msg ->
+                Text(msg, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+
+            if (discoveredPeers.isNotEmpty()) {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(stringResource(R.string.nearby_lan_title), style = MaterialTheme.typography.titleSmall)
+                        for (peer in discoveredPeers) {
+                            OutlinedButton(
+                                onClick = {
+                                    controller.connectManualAndSend(peer.hostIp, peer.port, pickedFiles)
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("${peer.displayName} (${peer.hostIp}:${peer.port} • ${peer.source})")
+                            }
+                        }
+                    }
+                }
+            }
+
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stringResource(R.string.manual_ip_title), style = MaterialTheme.typography.titleSmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = manualIp,
+                            onValueChange = { manualIp = it },
+                            label = { Text("IP (192.168.x.x)") },
+                            singleLine = true,
+                            modifier = Modifier.weight(2f),
+                        )
+                        OutlinedTextField(
+                            value = manualPort,
+                            onValueChange = { manualPort = it.filter(Char::isDigit) },
+                            label = { Text("Port") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    val portNum = manualPort.toIntOrNull()
+                    Button(
+                        onClick = {
+                            if (manualIp.isNotBlank() && portNum != null && portNum in 1..65535) {
+                                controller.connectManualAndSend(manualIp, portNum, pickedFiles)
+                            }
+                        },
+                        enabled = manualIp.isNotBlank() && portNum != null && portNum in 1..65535,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(stringResource(R.string.connect_button))
+                    }
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(12.dp))
+    }
+}
