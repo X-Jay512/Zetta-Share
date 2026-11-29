@@ -6,26 +6,33 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -37,6 +44,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -309,120 +317,213 @@ fun SessionStateOverlay(
                 1f
             }
             val remaining = (p.totalBytes - p.totalBytesTransferred).coerceAtLeast(0L)
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface,
+                shadowElevation = 2.dp,
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    // Zapya res/4V.xml total transfer progress header bar
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(40.dp)
+                            .background(ZettaColors.TransferTrackSlate),
                     ) {
-                        Text(
-                            text = if (p.direction == TransferDirection.SENDING) {
-                                stringResource(R.string.action_send)
-                            } else {
-                                stringResource(R.string.action_receive)
-                            },
-                            style = MaterialTheme.typography.titleMedium,
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(totalRatio.coerceAtLeast(0.02f))
+                                .fillMaxHeight()
+                                .background(ZettaColors.SkyCyan),
                         )
-                        Text(
-                            text = state.transportLabel,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(40.dp)
+                                .padding(horizontal = 14.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "${formatBytes(p.bytesPerSecond)}/s",
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = "ETA ${formatEtaSeconds(remaining, p.bytesPerSecond)}",
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                            Text(
+                                text = "${formatBytes(p.totalBytesTransferred)} / ${formatBytes(p.totalBytes)}",
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
                     }
-                    Text(
-                        text = "${p.currentFileIndex}/${p.totalFiles}: ${p.currentFileName}",
-                        style = MaterialTheme.typography.bodyMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    LinearProgressIndicator(
-                        progress = { fileRatio },
-                        modifier = Modifier.fillMaxWidth().semantics {
-                            contentDescription = "File progress ${(fileRatio * 100).toInt()} percent"
-                        },
-                    )
-                    Text(
-                        text = "${formatBytes(p.totalBytesTransferred)} / ${formatBytes(p.totalBytes)} • " +
-                            "${formatBytes(p.bytesPerSecond)}/s • ETA ${formatEtaSeconds(remaining, p.bytesPerSecond)}",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    LinearProgressIndicator(
-                        progress = { totalRatio },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    if (state.slowLanHint) {
+
+                    Column(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = if (p.direction == TransferDirection.SENDING) {
+                                    stringResource(R.string.action_send)
+                                } else {
+                                    stringResource(R.string.action_receive)
+                                },
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = ZettaColors.RoyalBlue.copy(alpha = 0.12f),
+                            ) {
+                                Text(
+                                    text = state.transportLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ZettaColors.RoyalBlue,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
                         Text(
-                            text = stringResource(R.string.slow_lan_suggestion),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.tertiary,
+                            text = "${p.currentFileIndex}/${p.totalFiles}: ${p.currentFileName}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
-                    }
-                    OutlinedButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) {
-                        Text(stringResource(R.string.action_cancel))
+                        LinearProgressIndicator(
+                            progress = { fileRatio },
+                            color = ZettaColors.SkyCyan,
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                            gapSize = 0.dp,
+                            drawStopIndicator = {},
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .semantics {
+                                    contentDescription = "File progress ${(fileRatio * 100).toInt()} percent"
+                                },
+                        )
+                        if (state.slowLanHint) {
+                            Text(
+                                text = stringResource(R.string.slow_lan_suggestion),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ZettaColors.AccentCoral,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onCancel,
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 10.dp),
+                        ) {
+                            Text(stringResource(R.string.action_cancel))
+                        }
                     }
                 }
             }
         }
-        is SessionUiState.Completed -> Card(
+        is SessionUiState.Completed -> Surface(
             modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surface,
+            shadowElevation = 2.dp,
         ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = "${state.result.filesTransferred} files • ${formatBytes(state.result.totalBytes)}",
-                    style = MaterialTheme.typography.titleMedium,
-                )
-                Text(
-                    text = "${formatBytes(state.result.averageBytesPerSec)}/s (${state.transportLabel})",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                if (state.direction == TransferDirection.RECEIVING) {
+            Column {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(38.dp)
+                        .background(ZettaColors.SkyCyan)
+                        .padding(horizontal = 14.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
                     Text(
-                        text = stringResource(R.string.saved_location_note),
-                        style = MaterialTheme.typography.bodySmall,
+                        text = "${state.result.filesTransferred} files • ${formatBytes(state.result.totalBytes)} • ${formatBytes(state.result.averageBytesPerSec)}/s (${state.transportLabel})",
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                    val ctx = LocalContext.current
-                    for (txt in state.receivedTexts) {
-                        val preview = txt.textPreview.orEmpty()
-                        var copied by remember(preview) { mutableStateOf(false) }
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        ) {
-                            Column(modifier = Modifier.padding(10.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(
-                                    text = preview,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    maxLines = 4,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                OutlinedButton(
-                                    onClick = {
-                                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                        cm?.setPrimaryClip(ClipData.newPlainText("Zetta Share", preview))
-                                        copied = true
-                                    },
+                }
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (state.direction == TransferDirection.RECEIVING) {
+                        Text(
+                            text = stringResource(R.string.saved_location_note),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        val ctx = LocalContext.current
+                        for (txt in state.receivedTexts) {
+                            val preview = txt.textPreview.orEmpty()
+                            var copied by remember(preview) { mutableStateOf(false) }
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp).fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     Text(
-                                        if (copied) stringResource(R.string.copied_passphrase) else stringResource(R.string.copy_text),
+                                        text = preview,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 4,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
+                                    OutlinedButton(
+                                        onClick = {
+                                            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            cm?.setPrimaryClip(ClipData.newPlainText("Zetta Share", preview))
+                                            copied = true
+                                        },
+                                        shape = RoundedCornerShape(999.dp),
+                                    ) {
+                                        Text(
+                                            if (copied) stringResource(R.string.copied_passphrase) else stringResource(R.string.copy_text),
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                if (state.slowLanHint) {
-                    Text(
-                        text = stringResource(R.string.slow_lan_suggestion),
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    if (onPreferWifiDirect != null) {
-                        OutlinedButton(onClick = onPreferWifiDirect, modifier = Modifier.fillMaxWidth()) {
-                            Text(stringResource(R.string.use_wifi_direct_next))
+                    if (state.slowLanHint) {
+                        Text(
+                            text = stringResource(R.string.slow_lan_suggestion),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        if (onPreferWifiDirect != null) {
+                            OutlinedButton(
+                                onClick = onPreferWifiDirect,
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(stringResource(R.string.use_wifi_direct_next))
+                            }
                         }
                     }
-                }
-                Button(onClick = onResetToIdle, modifier = Modifier.fillMaxWidth()) {
-                    Text("OK")
+                    Button(
+                        onClick = onResetToIdle,
+                        shape = RoundedCornerShape(999.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = ZettaColors.AccentCoral),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("OK", fontWeight = FontWeight.Bold)
+                    }
                 }
             }
         }
@@ -607,4 +708,145 @@ private fun OfferConfirmDialog(
             OutlinedButton(onClick = onReject) { Text(stringResource(R.string.action_reject)) }
         },
     )
+}
+
+data class PreparePermissionItem(
+    val title: String,
+    val subtitle: String,
+    val granted: Boolean,
+    val actionLabel: String,
+    val onAction: () -> Unit,
+)
+
+/**
+ * Calm Zapya-inspired "Prepare to Transfer" screen matching GroupPermissionActivity
+ * (sky-blue rounded cards with top-left pill badge and Grant / Checkmark indicators).
+ */
+@Composable
+fun PrepareToTransferPanel(
+    requiredItems: List<PreparePermissionItem>,
+    optionalItems: List<PreparePermissionItem>,
+    nextLabel: String,
+    onNext: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val isDark = isSystemInDarkTheme()
+    val cardBg = if (isDark) ZettaColors.PermCardBgDark else ZettaColors.PermCardBgLight
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                text = stringResource(R.string.prepare_to_transfer),
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                text = stringResource(R.string.get_ready_sharing),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        if (requiredItems.isNotEmpty()) {
+            PermissionGroupSectionCard(
+                badgeText = stringResource(R.string.required_permissions),
+                badgeColor = ZettaColors.RoyalBlue,
+                containerColor = cardBg,
+                items = requiredItems,
+            )
+        }
+
+        if (optionalItems.isNotEmpty()) {
+            PermissionGroupSectionCard(
+                badgeText = stringResource(R.string.optional_permissions),
+                badgeColor = ZettaColors.SkyCyan,
+                containerColor = cardBg,
+                items = optionalItems,
+            )
+        }
+
+        Button(
+            onClick = onNext,
+            shape = RoundedCornerShape(999.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = ZettaColors.AccentCoral),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp),
+        ) {
+            Text(nextLabel, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+@Composable
+private fun PermissionGroupSectionCard(
+    badgeText: String,
+    badgeColor: Color,
+    containerColor: Color,
+    items: List<PreparePermissionItem>,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = containerColor,
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Surface(
+                shape = RoundedCornerShape(topStart = 16.dp, bottomEnd = 16.dp),
+                color = badgeColor,
+            ) {
+                Text(
+                    text = badgeText,
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                )
+            }
+            Column(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                for (item in items) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = item.title,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = item.subtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (item.granted) {
+                            ZettaIcon(
+                                kind = ZettaIconKind.CHECK_CIRCLE,
+                                tint = ZettaColors.SkyCyan,
+                                size = 26.dp,
+                            )
+                        } else {
+                            Button(
+                                onClick = item.onAction,
+                                shape = RoundedCornerShape(999.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = ZettaColors.RoyalBlue),
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                            ) {
+                                Text(item.actionLabel, style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
