@@ -57,6 +57,7 @@ fun ReceiveScreen(
     var hasLocalNetPerm by remember { mutableStateOf(PermissionHelper.hasLocalNetworkPermission(context)) }
     var hasNearbyWifiPerm by remember { mutableStateOf(PermissionHelper.hasNearbyWifiPermission(context)) }
     var hasLegacyWritePerm by remember { mutableStateOf(PermissionHelper.hasLegacyStorageWritePermission(context)) }
+    var hasNotifPerm by remember { mutableStateOf(PermissionHelper.hasNotificationPermission(context)) }
     var hasCameraPerm by remember { mutableStateOf(PermissionHelper.hasCameraPermission(context)) }
     var showReverseScanner by remember { mutableStateOf(false) }
     var showWebModeDialog by remember { mutableStateOf(false) }
@@ -65,6 +66,7 @@ fun ReceiveScreen(
         hasLocalNetPerm = PermissionHelper.hasLocalNetworkPermission(context)
         hasNearbyWifiPerm = PermissionHelper.hasNearbyWifiPermission(context)
         hasLegacyWritePerm = PermissionHelper.hasLegacyStorageWritePermission(context)
+        hasNotifPerm = PermissionHelper.hasNotificationPermission(context)
         if (restartHost && initialScannedQr == null && !showReverseScanner && hasLocalNetPerm) {
             controller.startReceiveHosting(useAppLinkFormat)
         }
@@ -93,7 +95,9 @@ fun ReceiveScreen(
 
     DisposableEffect(Unit) {
         onDispose {
-            controller.cancelActiveSession()
+            if (controller.sessionState.value is SessionUiState.Hosting) {
+                controller.cancelActiveSession()
+            }
         }
     }
 
@@ -138,6 +142,18 @@ fun ReceiveScreen(
                 rationale = stringResource(R.string.rationale_storage_legacy),
                 onRequest = {
                     PermissionHelper.legacyWritePermissionNameOrNull()?.let {
+                        runtimePermLauncher.launch(it)
+                    }
+                },
+                onOpenSettings = { PermissionHelper.openAppSettings(context) },
+            )
+        }
+
+        if (!hasNotifPerm) {
+            PermissionRationaleCard(
+                rationale = stringResource(R.string.rationale_notifications),
+                onRequest = {
+                    PermissionHelper.notificationPermissionNameOrNull()?.let {
                         runtimePermLauncher.launch(it)
                     }
                 },

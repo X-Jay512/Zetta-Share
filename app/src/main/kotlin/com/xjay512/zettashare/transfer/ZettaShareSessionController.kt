@@ -4,13 +4,20 @@ import android.content.Context
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
+import com.xjay512.zettashare.data.HistoryDatabase
+import com.xjay512.zettashare.data.TransferHistoryRecord
+import com.xjay512.zettashare.data.TransferRecordItem
+import com.xjay512.zettashare.data.TrustedDeviceRecord
 import com.xjay512.zettashare.media.FilePickerHelper
 import com.xjay512.zettashare.media.MediaStoreFileSaver
 import com.xjay512.zettashare.media.PickedFile
+import com.xjay512.zettashare.media.SavedItemSummary
+import com.xjay512.zettashare.service.TransferForegroundService
 import dev.offlineshare.protocol.BootstrapCandidate
 import dev.offlineshare.protocol.BootstrapCandidateType
 import dev.offlineshare.protocol.BootstrapPayload
 import dev.offlineshare.protocol.BufferPool
+import dev.offlineshare.protocol.OfferItemKind
 import dev.offlineshare.protocol.OneTimeTokenStore
 import dev.offlineshare.protocol.ProtocolConstants
 import dev.offlineshare.protocol.ProtocolException
@@ -51,10 +58,19 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.InetAddress
+import java.security.SecureRandom
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicReference
+
+data class OfferDecision(
+    val accepted: Boolean,
+    val trustDevice: Boolean = false,
+)
 
 data class PendingOfferUi(
     val peerName: String,
+    val peerCertFpHex: String?,
+    val isTrustedDevice: Boolean,
     val offer: ProtocolMessage.Offer,
     val availableFreeBytes: Long,
 )
@@ -96,6 +112,7 @@ sealed interface SessionUiState {
         val result: TransferBatchResult,
         val transportLabel: String,
         val slowLanHint: Boolean,
+        val receivedTexts: List<SavedItemSummary> = emptyList(),
     ) : SessionUiState
 
     data class Failed(
@@ -103,6 +120,16 @@ sealed interface SessionUiState {
         val logs: List<CandidateFailureLog> = emptyList(),
         val missingRequirements: List<TransportRequirement> = emptyList(),
     ) : SessionUiState
+}
+
+object ZettaShareAppContainer {
+    @Volatile
+    private var controller: ZettaShareSessionController? = null
+
+    fun getController(context: Context): ZettaShareSessionController =
+        controller ?: synchronized(this) {
+            controller ?: ZettaShareSessionController(context.applicationContext).also { controller = it }
+        }
 }
 
 class ZettaShareSessionController(
@@ -115,7 +142,8 @@ class ZettaShareSessionController(
     private val tokenStore = OneTimeTokenStore()
     private val bufferPool = BufferPool(BufferPool.DEFAULT_BUFFER_BYTES, BufferPool.DEFAULT_POOL_SLOTS)
     private val engine = TransferEngine(bufferPool = bufferPool, progressMinIntervalMs = 200L)
-    private val fileSaver = MediaStoreFileSaver(appContext)
+    val historyDb = HistoryDatabase.getInstance(appContext)
+    private val fileSaver = MediaStoreFileSaver(appContext, historyDb = historyDb)
 
     val lanTransport = LanTcpTransport(appContext) { getOrCreateIdentitySync() }
     val localHotspotTransport = LocalHotspotTransport(appContext) { getOrCreateIdentitySync() }
@@ -140,14 +168,30 @@ class ZettaShareSessionController(
     private val _transportPreference = MutableStateFlow(TransportPreference.AUTO)
     val transportPreference: StateFlow<TransportPreference> = _transportPreference.asStateFlow()
 
+    private val _transferHistory = MutableStateFlow<List<TransferHistoryRecord>>(emptyList())
+    val transferHistory: StateFlow<List<TransferHistoryRecord>> = _transferHistory.asStateFlow()
+
+    private val _trustedDevices = MutableStateFlow<List<TrustedDeviceRecord>>(emptyList())
+    val trustedDevices: StateFlow<List<TrustedDeviceRecord>> = _trustedDevices.asStateFlow()
+
+    private val _sharedPreloadFiles = MutableStateFlow<List<PickedFile>>(emptyList())
+    val sharedPreloadFiles: StateFlow<List<PickedFile>> = _sharedPreloadFiles.asStateFlow()
+
     private var activeJob: Job? = null
     private var discoveryJob: Job? = null
     private var activeHostHandle: MultiTransportHostHandle? = null
     private var activeChannel: DuplexChannel? = null
 
-    private var offerDecision: CompletableDeferred<Boolean>? = null
+    private var offerDecision: CompletableDeferred<OfferDecision>? = null
     private var sasDecision: CompletableDeferred<Boolean>? = null
     private var manualWifiDecision: CompletableDeferred<Boolean>? = null
+
+    init {
+        scope.launch(Dispatchers.IO) {
+            runCatching { historyDb.pruneExpiredResumes() }
+            refreshHistorySync()
+        }
+    }
 
     fun setNickname(name: String) {
         val cleaned = name.trim().take(ProtocolConstants.MAX_BOOTSTRAP_NICKNAME_BYTES)
@@ -158,6 +202,52 @@ class ZettaShareSessionController(
 
     fun setTransportPreference(preference: TransportPreference) {
         _transportPreference.value = preference
+    }
+
+    fun setSharedPreloadFiles(files: List<PickedFile>) {
+        if (files.isNotEmpty()) {
+            _sharedPreloadFiles.value = files
+        }
+    }
+
+    fun consumeSharedPreloadFiles(): List<PickedFile> {
+        val current = _sharedPreloadFiles.value
+        if (current.isNotEmpty()) {
+            _sharedPreloadFiles.value = emptyList()
+        }
+        return current
+    }
+
+    fun refreshHistory() {
+        scope.launch(Dispatchers.IO) {
+            refreshHistorySync()
+        }
+    }
+
+    private fun refreshHistorySync() {
+        _transferHistory.value = historyDb.listTransfers()
+        _trustedDevices.value = historyDb.listTrustedDevices()
+    }
+
+    fun clearTransferHistory() {
+        scope.launch(Dispatchers.IO) {
+            historyDb.clearHistory()
+            refreshHistorySync()
+        }
+    }
+
+    fun toggleTrustedAutoAccept(certFpHex: String, enabled: Boolean) {
+        scope.launch(Dispatchers.IO) {
+            historyDb.setTrustedAutoAccept(certFpHex, enabled)
+            refreshHistorySync()
+        }
+    }
+
+    fun removeTrustedDevice(certFpHex: String) {
+        scope.launch(Dispatchers.IO) {
+            historyDb.removeTrustedDevice(certFpHex)
+            refreshHistorySync()
+        }
     }
 
     fun startLanDiscovery() {
@@ -222,7 +312,7 @@ class ZettaShareSessionController(
 
                 val multi = connectionManager.startMultiTransportHost(
                     session = HostingSession(issued.sessionId, serviceName = _deviceNickname.value),
-                    captureClientCert = !isReverse,
+                    captureClientCert = true,
                     preference = pref,
                     acceptTimeoutMs = ttlMs,
                     onSnapshotChanged = { snap -> latestSnapshot.set(snap) },
@@ -278,11 +368,12 @@ class ZettaShareSessionController(
                 }
 
                 activeChannel = channel
+                val peerFpHex = extractPeerFingerprintHex(channel)
                 if (reverseSendFiles == null) {
-                    runHostReceiveOrSasSession(channel)
+                    runHostReceiveOrSasSession(channel, peerFpHex)
                 } else {
                     withTransferLocks {
-                        withContext(Dispatchers.IO) {
+                        val peerIdentity = withContext(Dispatchers.IO) {
                             ProtocolHandshake.hostWithToken(
                                 channel.input,
                                 channel.output,
@@ -290,7 +381,12 @@ class ZettaShareSessionController(
                                 tokenStore,
                             )
                         }
-                        sendPickedFilesOverChannel(channel, reverseSendFiles)
+                        sendPickedFilesOverChannel(
+                            channel = channel,
+                            files = reverseSendFiles,
+                            peerName = peerIdentity.deviceName,
+                            peerFpHex = peerFpHex,
+                        )
                     }
                 }
             } catch (_: CancellationException) {
@@ -313,8 +409,6 @@ class ZettaShareSessionController(
 
     /**
      * Standard QR flow: Sender scans Receiver's QR (or Reverse QR receiver scans Sender's QR).
-     * Automatically tries LAN TCP (1.5s) -> Wi-Fi Direct -> LocalOnlyHotspot according to priority
-     * or user Transport Override.
      */
     fun connectFromScannedQr(qrText: String, filesToSendIfSender: List<PickedFile>) {
         cancelActiveSession()
@@ -358,6 +452,7 @@ class ZettaShareSessionController(
                     return@launch
                 }
                 activeChannel = channel
+                val peerFpHex = HistoryDatabase.toHex(payload.certFingerprintSha256)
 
                 withTransferLocks {
                     withContext(Dispatchers.IO) {
@@ -374,9 +469,14 @@ class ZettaShareSessionController(
                             _sessionState.value = SessionUiState.Failed("No files selected to send")
                             return@withTransferLocks
                         }
-                        sendPickedFilesOverChannel(channel, filesToSendIfSender)
+                        sendPickedFilesOverChannel(
+                            channel = channel,
+                            files = filesToSendIfSender,
+                            peerName = payload.nickname,
+                            peerFpHex = peerFpHex,
+                        )
                     } else {
-                        receiveOverChannel(channel, payload.nickname)
+                        receiveOverChannel(channel, payload.nickname, peerFpHex)
                     }
                 }
             } catch (_: CancellationException) {
@@ -406,9 +506,10 @@ class ZettaShareSessionController(
                 activeChannel = channel
                 val peerFp = channel.peerCertFingerprintSha256
                     ?: error("Missing peer cert fingerprint")
+                val peerFpHex = HistoryDatabase.toHex(peerFp)
 
                 withTransferLocks {
-                    withContext(Dispatchers.IO) {
+                    val peerIdentity = withContext(Dispatchers.IO) {
                         ProtocolHandshake.sasInitiator(
                             input = channel.input,
                             output = channel.output,
@@ -423,7 +524,12 @@ class ZettaShareSessionController(
                             },
                         )
                     }
-                    sendPickedFilesOverChannel(channel, files)
+                    sendPickedFilesOverChannel(
+                        channel = channel,
+                        files = files,
+                        peerName = peerIdentity.deviceName,
+                        peerFpHex = peerFpHex,
+                    )
                 }
             } catch (_: CancellationException) {
                 _sessionState.value = SessionUiState.Idle
@@ -445,8 +551,8 @@ class ZettaShareSessionController(
         sasDecision = null
     }
 
-    fun respondToOffer(accepted: Boolean) {
-        offerDecision?.complete(accepted)
+    fun respondToOffer(accepted: Boolean, trustDevice: Boolean = false) {
+        offerDecision?.complete(OfferDecision(accepted = accepted, trustDevice = trustDevice))
         offerDecision = null
     }
 
@@ -463,7 +569,10 @@ class ZettaShareSessionController(
         _sessionState.value = SessionUiState.Idle
     }
 
-    private suspend fun runHostReceiveOrSasSession(channel: DuplexChannel) {
+    private suspend fun runHostReceiveOrSasSession(
+        channel: DuplexChannel,
+        peerFpHex: String?,
+    ) {
         withTransferLocks {
             val peerIdentity = withContext(Dispatchers.IO) {
                 val frame = dev.offlineshare.protocol.FrameCodec.readRawFrame(channel.input)
@@ -522,7 +631,7 @@ class ZettaShareSessionController(
                                 "Invalid SAS commitment length",
                             )
                         }
-                        val nonceB = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+                        val nonceB = ByteArray(32).also { SecureRandom().nextBytes(it) }
                         dev.offlineshare.protocol.FrameCodec.writeMessage(
                             channel.output,
                             ProtocolMessage.Hello(
@@ -577,72 +686,261 @@ class ZettaShareSessionController(
                     }
                 }
             }
-            receiveOverChannel(channel, peerIdentity.deviceName)
+            receiveOverChannel(channel, peerIdentity.deviceName, peerFpHex)
         }
     }
 
     private suspend fun sendPickedFilesOverChannel(
         channel: DuplexChannel,
         files: List<PickedFile>,
+        peerName: String,
+        peerFpHex: String?,
     ) {
         val sources = FilePickerHelper.toSendSources(files, appContext.contentResolver)
         val label = channel.transportDisplayLabel
-        val result = engine.sendBatch(
-            input = channel.input,
-            output = channel.output,
-            sources = sources,
-        ) { progress ->
-            val slowHint = isSlowLan(channel, progress.totalBytesTransferred, progress.bytesPerSecond)
-            _sessionState.value = SessionUiState.Transferring(
-                progress = progress,
+        val startMs = System.currentTimeMillis()
+        try {
+            val result = engine.sendBatch(
+                input = channel.input,
+                output = channel.output,
+                sources = sources,
+            ) { progress ->
+                val slowHint = isSlowLan(channel, progress.totalBytesTransferred, progress.bytesPerSecond)
+                _sessionState.value = SessionUiState.Transferring(
+                    progress = progress,
+                    transportLabel = label,
+                    slowLanHint = slowHint,
+                )
+            }
+            withContext(Dispatchers.IO) {
+                historyDb.recordTransfer(
+                    batchIdHex = HistoryDatabase.toHex(result.batchId),
+                    direction = TransferDirection.SENDING.name,
+                    peerName = peerName,
+                    peerCertFpHex = peerFpHex,
+                    transportLabel = label,
+                    totalFiles = result.filesTransferred,
+                    totalBytes = result.totalBytes,
+                    avgBytesPerSec = result.averageBytesPerSec,
+                    status = "COMPLETED",
+                    errorMessage = null,
+                    items = files.map { f ->
+                        TransferRecordItem(
+                            relativePath = f.relativePath,
+                            kind = f.itemKind.name,
+                            sizeBytes = f.sizeBytes,
+                            savedLocation = null,
+                            textPreview = f.inlineTextPayload,
+                            status = "COMPLETED",
+                        )
+                    },
+                    createdUtcMs = startMs,
+                )
+                refreshHistorySync()
+            }
+            val slowFinal = isSlowLan(channel, result.totalBytes, result.averageBytesPerSec)
+            _sessionState.value = SessionUiState.Completed(
+                direction = TransferDirection.SENDING,
+                result = result,
                 transportLabel = label,
-                slowLanHint = slowHint,
+                slowLanHint = slowFinal,
             )
+        } catch (t: Throwable) {
+            recordFailedTransfer(
+                direction = TransferDirection.SENDING,
+                peerName = peerName,
+                peerFpHex = peerFpHex,
+                label = label,
+                items = files.map { f ->
+                    TransferRecordItem(
+                        relativePath = f.relativePath,
+                        kind = f.itemKind.name,
+                        sizeBytes = f.sizeBytes,
+                        savedLocation = null,
+                        textPreview = f.inlineTextPayload,
+                        status = if (t is CancellationException) "CANCELLED" else "FAILED",
+                    )
+                },
+                status = if (t is CancellationException) "CANCELLED" else "FAILED",
+                errorMessage = t.message,
+                startMs = startMs,
+            )
+            throw t
         }
-        val slowFinal = isSlowLan(channel, result.totalBytes, result.averageBytesPerSec)
-        _sessionState.value = SessionUiState.Completed(
-            direction = TransferDirection.SENDING,
-            result = result,
-            transportLabel = label,
-            slowLanHint = slowFinal,
-        )
     }
 
     private suspend fun receiveOverChannel(
         channel: DuplexChannel,
         peerName: String,
+        peerFpHex: String?,
     ) {
         val label = channel.transportDisplayLabel
-        val result = engine.receiveBatch(
-            input = channel.input,
-            output = channel.output,
-            sink = fileSaver,
-            confirmOffer = { offer ->
-                val d = CompletableDeferred<Boolean>()
-                offerDecision = d
-                _sessionState.value = SessionUiState.AwaitingOfferConfirm(
-                    PendingOfferUi(
-                        peerName = peerName,
-                        offer = offer,
-                        availableFreeBytes = fileSaver.availableFreeBytes(),
-                    ),
-                )
-                d.await()
-            },
-        ) { progress ->
-            _sessionState.value = SessionUiState.Transferring(
-                progress = progress,
-                transportLabel = label,
-                slowLanHint = isSlowLan(channel, progress.totalBytesTransferred, progress.bytesPerSecond),
-            )
+        val startMs = System.currentTimeMillis()
+        val savedItems = CopyOnWriteArrayList<SavedItemSummary>()
+        var capturedOffer: ProtocolMessage.Offer? = null
+
+        fileSaver.beginSession(peerFpHex.orEmpty()) { summary ->
+            savedItems += summary
         }
-        _sessionState.value = SessionUiState.Completed(
-            direction = TransferDirection.RECEIVING,
-            result = result,
-            transportLabel = label,
-            slowLanHint = isSlowLan(channel, result.totalBytes, result.averageBytesPerSec),
-        )
+        try {
+            val result = engine.receiveBatch(
+                input = channel.input,
+                output = channel.output,
+                sink = fileSaver,
+                peerFingerprintHex = peerFpHex.orEmpty(),
+                confirmOffer = { offer ->
+                    capturedOffer = offer
+                    val existingTrust = withContext(Dispatchers.IO) {
+                        peerFpHex?.let { historyDb.getTrustedDevice(it) }
+                    }
+                    if (existingTrust?.autoAccept == true && peerFpHex != null) {
+                        withContext(Dispatchers.IO) {
+                            historyDb.upsertTrustedDevice(peerFpHex, peerName, autoAccept = true)
+                            refreshHistorySync()
+                        }
+                        true
+                    } else {
+                        val d = CompletableDeferred<OfferDecision>()
+                        offerDecision = d
+                        _sessionState.value = SessionUiState.AwaitingOfferConfirm(
+                            PendingOfferUi(
+                                peerName = peerName,
+                                peerCertFpHex = peerFpHex,
+                                isTrustedDevice = existingTrust != null,
+                                offer = offer,
+                                availableFreeBytes = fileSaver.availableFreeBytes(),
+                            ),
+                        )
+                        val decision = d.await()
+                        if (decision.accepted && decision.trustDevice && peerFpHex != null) {
+                            withContext(Dispatchers.IO) {
+                                historyDb.upsertTrustedDevice(peerFpHex, peerName, autoAccept = true)
+                                refreshHistorySync()
+                            }
+                        } else if (decision.accepted && existingTrust != null && peerFpHex != null) {
+                            withContext(Dispatchers.IO) {
+                                historyDb.upsertTrustedDevice(peerFpHex, peerName, autoAccept = existingTrust.autoAccept)
+                                refreshHistorySync()
+                            }
+                        }
+                        decision.accepted
+                    }
+                },
+            ) { progress ->
+                _sessionState.value = SessionUiState.Transferring(
+                    progress = progress,
+                    transportLabel = label,
+                    slowLanHint = isSlowLan(channel, progress.totalBytesTransferred, progress.bytesPerSecond),
+                )
+            }
+
+            withContext(Dispatchers.IO) {
+                historyDb.recordTransfer(
+                    batchIdHex = HistoryDatabase.toHex(result.batchId),
+                    direction = TransferDirection.RECEIVING.name,
+                    peerName = peerName,
+                    peerCertFpHex = peerFpHex,
+                    transportLabel = label,
+                    totalFiles = result.filesTransferred,
+                    totalBytes = result.totalBytes,
+                    avgBytesPerSec = result.averageBytesPerSec,
+                    status = "COMPLETED",
+                    errorMessage = null,
+                    items = savedItems.map { s ->
+                        TransferRecordItem(
+                            relativePath = s.relativePath,
+                            kind = s.kind.name,
+                            sizeBytes = s.sizeBytes,
+                            savedLocation = s.savedLocation,
+                            textPreview = s.textPreview,
+                            status = "COMPLETED",
+                        )
+                    },
+                    createdUtcMs = startMs,
+                )
+                refreshHistorySync()
+            }
+
+            val receivedTexts = savedItems.filter {
+                (it.kind == OfferItemKind.TEXT_UTF8 || it.kind == OfferItemKind.VCARD) &&
+                    !it.textPreview.isNullOrEmpty()
+            }
+            _sessionState.value = SessionUiState.Completed(
+                direction = TransferDirection.RECEIVING,
+                result = result,
+                transportLabel = label,
+                slowLanHint = isSlowLan(channel, result.totalBytes, result.averageBytesPerSec),
+                receivedTexts = receivedTexts,
+            )
+        } catch (t: Throwable) {
+            val offerItems = capturedOffer?.items.orEmpty()
+            val status = when {
+                savedItems.isNotEmpty() -> "PARTIAL"
+                t is CancellationException -> "CANCELLED"
+                else -> "FAILED"
+            }
+            if (offerItems.isNotEmpty()) {
+                val savedByPath = savedItems.associateBy { it.relativePath }
+                recordFailedTransfer(
+                    direction = TransferDirection.RECEIVING,
+                    peerName = peerName,
+                    peerFpHex = peerFpHex,
+                    label = label,
+                    items = offerItems.map { oi ->
+                        val saved = savedByPath[oi.relativePath]
+                        TransferRecordItem(
+                            relativePath = oi.relativePath,
+                            kind = oi.kind.name,
+                            sizeBytes = oi.sizeBytes,
+                            savedLocation = saved?.savedLocation,
+                            textPreview = saved?.textPreview,
+                            status = if (saved != null) "COMPLETED" else status,
+                        )
+                    },
+                    status = status,
+                    errorMessage = t.message,
+                    startMs = startMs,
+                )
+            }
+            throw t
+        } finally {
+            fileSaver.endSession()
+        }
     }
+
+    private suspend fun recordFailedTransfer(
+        direction: TransferDirection,
+        peerName: String,
+        peerFpHex: String?,
+        label: String,
+        items: List<TransferRecordItem>,
+        status: String,
+        errorMessage: String?,
+        startMs: Long,
+    ) {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                historyDb.recordTransfer(
+                    batchIdHex = "00",
+                    direction = direction.name,
+                    peerName = peerName,
+                    peerCertFpHex = peerFpHex,
+                    transportLabel = label,
+                    totalFiles = items.size,
+                    totalBytes = items.sumOf { it.sizeBytes },
+                    avgBytesPerSec = 0L,
+                    status = status,
+                    errorMessage = errorMessage,
+                    items = items,
+                    createdUtcMs = startMs,
+                )
+                refreshHistorySync()
+            }
+        }
+    }
+
+    private fun extractPeerFingerprintHex(channel: DuplexChannel): String? =
+        (channel as? TlsDuplexChannel)?.peerCertFingerprintSha256?.let(HistoryDatabase::toHex)
 
     private fun isSlowLan(channel: DuplexChannel, bytesTransferred: Long, bytesPerSec: Long): Boolean =
         channel.transportType == BootstrapCandidateType.LAN_IPV4_TCP &&
@@ -675,6 +973,7 @@ class ZettaShareSessionController(
     }
 
     private suspend inline fun <T> withTransferLocks(block: () -> T): T {
+        TransferForegroundService.start(appContext)
         val pm = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
         val wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ZettaShare:Transfer").apply {
             setReferenceCounted(false)
@@ -696,6 +995,7 @@ class ZettaShareSessionController(
         } finally {
             runCatching { if (wifiLock?.isHeld == true) wifiLock.release() }
             runCatching { if (wakeLock.isHeld) wakeLock.release() }
+            TransferForegroundService.stop(appContext)
         }
     }
 

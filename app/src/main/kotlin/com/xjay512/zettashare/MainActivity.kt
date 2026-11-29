@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -25,6 +24,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -35,29 +35,42 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import com.xjay512.zettashare.media.FilePickerHelper
+import com.xjay512.zettashare.transfer.SessionUiState
+import com.xjay512.zettashare.transfer.ZettaShareAppContainer
 import com.xjay512.zettashare.transfer.ZettaShareSessionController
 import com.xjay512.zettashare.ui.BenchmarkScreen
+import com.xjay512.zettashare.ui.HistoryScreen
 import com.xjay512.zettashare.ui.ReceiveScreen
 import com.xjay512.zettashare.ui.SendScreen
 import com.xjay512.zettashare.ui.SettingsScreen
 import dev.offlineshare.protocol.BootstrapPayload
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private enum class AppScreen {
     HOME,
     SEND,
     RECEIVE,
+    HISTORY,
     SETTINGS,
     BENCHMARK,
 }
 
 class MainActivity : ComponentActivity() {
     private lateinit var controller: ZettaShareSessionController
+    private val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val deepLinkQr = mutableStateOf<String?>(null)
+    private val shareTriggerCount = mutableStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        controller = ZettaShareSessionController(applicationContext)
+        controller = ZettaShareAppContainer.getController(applicationContext)
         handleIncomingIntent(intent)
 
         setContent {
@@ -67,6 +80,7 @@ class MainActivity : ComponentActivity() {
                     controller = controller,
                     pendingQrText = deepLinkQr.value,
                     onConsumePendingQr = { deepLinkQr.value = null },
+                    shareTrigger = shareTriggerCount.value,
                 )
             }
         }
@@ -74,18 +88,41 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handleIncomingIntent(intent)
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        controller.release()
+        activityScope.cancel()
+        // Intentionally do not release singleton controller here so active foreground transfers survive rotation/backgrounding.
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        val uriString = intent?.dataString ?: return
-        runCatching { BootstrapPayload.decodeQrText(uriString) }
-            .onSuccess { deepLinkQr.value = uriString }
+        if (intent == null) return
+        when (intent.action) {
+            Intent.ACTION_VIEW -> {
+                val uriString = intent.dataString ?: return
+                runCatching { BootstrapPayload.decodeQrText(uriString) }
+                    .onSuccess {
+                        deepLinkQr.value = uriString
+                        intent.data = null
+                    }
+            }
+            Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> {
+                val safeIntent = Intent(intent)
+                intent.action = null
+                activityScope.launch {
+                    val resolved = withContext(Dispatchers.IO) {
+                        FilePickerHelper.resolveIncomingShareIntent(applicationContext, safeIntent)
+                    }
+                    if (resolved.isNotEmpty()) {
+                        controller.setSharedPreloadFiles(resolved)
+                        shareTriggerCount.value += 1
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -94,10 +131,16 @@ private fun ZettaShareRoot(
     controller: ZettaShareSessionController,
     pendingQrText: String?,
     onConsumePendingQr: () -> Unit,
+    shareTrigger: Int,
 ) {
     var screen by remember { mutableStateOf(AppScreen.HOME) }
     var useAppLinkFormat by remember { mutableStateOf(true) }
-    var showHistoryDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(shareTrigger) {
+        if (shareTrigger > 0) {
+            screen = AppScreen.SEND
+        }
+    }
 
     val targetFromDeepLink = remember(pendingQrText) {
         if (pendingQrText == null) {
@@ -113,13 +156,20 @@ private fun ZettaShareRoot(
         screen = targetFromDeepLink
     }
 
-    BackHandler(enabled = screen != AppScreen.HOME) {
-        if (screen == AppScreen.BENCHMARK) {
-            screen = AppScreen.SETTINGS
-        } else {
+    fun navigateHomeFromSessionScreen() {
+        if (controller.sessionState.value !is SessionUiState.Transferring) {
             controller.cancelActiveSession()
-            onConsumePendingQr()
-            screen = AppScreen.HOME
+        }
+        onConsumePendingQr()
+        screen = AppScreen.HOME
+    }
+
+    BackHandler(enabled = screen != AppScreen.HOME) {
+        when (screen) {
+            AppScreen.BENCHMARK -> screen = AppScreen.SETTINGS
+            AppScreen.SEND, AppScreen.RECEIVE -> navigateHomeFromSessionScreen()
+            AppScreen.HISTORY, AppScreen.SETTINGS -> screen = AppScreen.HOME
+            AppScreen.HOME -> Unit
         }
     }
 
@@ -129,7 +179,7 @@ private fun ZettaShareRoot(
             AppScreen.HOME -> HomeScreen(
                 onSend = { screen = AppScreen.SEND },
                 onReceive = { screen = AppScreen.RECEIVE },
-                onHistory = { showHistoryDialog = true },
+                onHistory = { screen = AppScreen.HISTORY },
                 onSettings = { screen = AppScreen.SETTINGS },
                 modifier = contentMod,
             )
@@ -137,20 +187,19 @@ private fun ZettaShareRoot(
                 controller = controller,
                 useAppLinkFormat = useAppLinkFormat,
                 initialScannedQr = pendingQrText,
-                onBack = {
-                    onConsumePendingQr()
-                    screen = AppScreen.HOME
-                },
+                onBack = { navigateHomeFromSessionScreen() },
                 modifier = contentMod,
             )
             AppScreen.RECEIVE -> ReceiveScreen(
                 controller = controller,
                 useAppLinkFormat = useAppLinkFormat,
                 initialScannedQr = pendingQrText,
-                onBack = {
-                    onConsumePendingQr()
-                    screen = AppScreen.HOME
-                },
+                onBack = { navigateHomeFromSessionScreen() },
+                modifier = contentMod,
+            )
+            AppScreen.HISTORY -> HistoryScreen(
+                controller = controller,
+                onBack = { screen = AppScreen.HOME },
                 modifier = contentMod,
             )
             AppScreen.SETTINGS -> SettingsScreen(
@@ -166,17 +215,6 @@ private fun ZettaShareRoot(
                 modifier = contentMod,
             )
         }
-    }
-
-    if (showHistoryDialog) {
-        AlertDialog(
-            onDismissRequest = { showHistoryDialog = false },
-            title = { Text(stringResource(R.string.action_history)) },
-            text = { Text(stringResource(R.string.history_phase3_note)) },
-            confirmButton = {
-                TextButton(onClick = { showHistoryDialog = false }) { Text("OK") }
-            },
-        )
     }
 }
 

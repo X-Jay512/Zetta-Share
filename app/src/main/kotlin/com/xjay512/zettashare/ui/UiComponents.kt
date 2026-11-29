@@ -22,6 +22,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -123,14 +124,16 @@ fun PickedFileRow(
         }
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = file.displayName,
+                text = if (file.relativePath != file.displayName) file.relativePath else file.displayName,
                 style = MaterialTheme.typography.bodyMedium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                text = formatBytes(file.sizeBytes),
+                text = file.inlineTextPayload?.replace('\n', ' ')?.take(60) ?: formatBytes(file.sizeBytes),
                 style = MaterialTheme.typography.bodySmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
@@ -258,7 +261,7 @@ private fun ActionFixCard(
 fun SessionStateOverlay(
     state: SessionUiState,
     onRespondSas: (Boolean) -> Unit,
-    onRespondOffer: (Boolean) -> Unit,
+    onRespondOffer: (Boolean, Boolean) -> Unit,
     onRespondManualWifiJoin: (Boolean) -> Unit = {},
     onRequestPermission: ((String) -> Unit)? = null,
     onPreferWifiDirect: (() -> Unit)? = null,
@@ -278,8 +281,8 @@ fun SessionStateOverlay(
         )
         is SessionUiState.AwaitingOfferConfirm -> OfferConfirmDialog(
             pending = state.pending,
-            onAccept = { onRespondOffer(true) },
-            onReject = { onRespondOffer(false) },
+            onAccept = { trust -> onRespondOffer(true, trust) },
+            onReject = { onRespondOffer(false, false) },
         )
         is SessionUiState.Connecting -> Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -378,6 +381,34 @@ fun SessionStateOverlay(
                         text = stringResource(R.string.saved_location_note),
                         style = MaterialTheme.typography.bodySmall,
                     )
+                    val ctx = LocalContext.current
+                    for (txt in state.receivedTexts) {
+                        val preview = txt.textPreview.orEmpty()
+                        var copied by remember(preview) { mutableStateOf(false) }
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = preview,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 4,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                OutlinedButton(
+                                    onClick = {
+                                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        cm?.setPrimaryClip(ClipData.newPlainText("Zetta Share", preview))
+                                        copied = true
+                                    },
+                                ) {
+                                    Text(
+                                        if (copied) stringResource(R.string.copied_passphrase) else stringResource(R.string.copy_text),
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
                 if (state.slowLanHint) {
                     Text(
@@ -519,12 +550,25 @@ private fun SasConfirmDialog(
 @Composable
 private fun OfferConfirmDialog(
     pending: PendingOfferUi,
-    onAccept: () -> Unit,
+    onAccept: (Boolean) -> Unit,
     onReject: () -> Unit,
 ) {
+    var trustChecked by remember(pending.peerCertFpHex) { mutableStateOf(false) }
+
     AlertDialog(
         onDismissRequest = onReject,
-        title = { Text("${pending.peerName} -> ${pending.offer.items.size} items") },
+        title = {
+            Column {
+                Text("${pending.peerName} -> ${pending.offer.items.size} items")
+                if (pending.isTrustedDevice) {
+                    Text(
+                        text = stringResource(R.string.trusted_badge),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+        },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
@@ -532,7 +576,7 @@ private fun OfferConfirmDialog(
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.SemiBold,
                 )
-                LazyColumn(modifier = Modifier.height(160.dp)) {
+                LazyColumn(modifier = Modifier.height(150.dp)) {
                     items(pending.offer.items.take(50)) { item ->
                         Text(
                             text = "${item.relativePath} (${formatBytes(item.sizeBytes)})",
@@ -542,10 +586,22 @@ private fun OfferConfirmDialog(
                         )
                     }
                 }
+                if (pending.peerCertFpHex != null && !pending.isTrustedDevice) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Checkbox(checked = trustChecked, onCheckedChange = { trustChecked = it })
+                        Text(
+                            text = stringResource(R.string.trust_device_checkbox),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
             }
         },
         confirmButton = {
-            Button(onClick = onAccept) { Text(stringResource(R.string.action_accept)) }
+            Button(onClick = { onAccept(trustChecked) }) { Text(stringResource(R.string.action_accept)) }
         },
         dismissButton = {
             OutlinedButton(onClick = onReject) { Text(stringResource(R.string.action_reject)) }

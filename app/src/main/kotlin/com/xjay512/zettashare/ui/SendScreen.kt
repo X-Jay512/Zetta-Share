@@ -1,5 +1,7 @@
 package com.xjay512.zettashare.ui
 
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -17,6 +19,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
@@ -65,12 +68,15 @@ fun SendScreen(
     val scope = rememberCoroutineScope()
     val sessionState by controller.sessionState.collectAsStateWithLifecycle()
     val discoveredPeers by controller.discoveredPeers.collectAsStateWithLifecycle()
+    val sharedPreload by controller.sharedPreloadFiles.collectAsStateWithLifecycle()
 
     var pickedFiles by remember { mutableStateOf<List<PickedFile>>(emptyList()) }
     var showScanner by remember { mutableStateOf(false) }
+    var showTextDialog by remember { mutableStateOf(false) }
     var hasCameraPerm by remember { mutableStateOf(PermissionHelper.hasCameraPermission(context)) }
     var hasLocalNetPerm by remember { mutableStateOf(PermissionHelper.hasLocalNetworkPermission(context)) }
     var hasNearbyWifiPerm by remember { mutableStateOf(PermissionHelper.hasNearbyWifiPermission(context)) }
+    var hasNotifPerm by remember { mutableStateOf(PermissionHelper.hasNotificationPermission(context)) }
     var envBlockers by remember {
         mutableStateOf(
             controller.checkEnvironmentRequirements().filterNot { it is TransportRequirement.Permission },
@@ -81,9 +87,19 @@ fun SendScreen(
     var cameraError by remember { mutableStateOf<String?>(null) }
     val thumbCache = remember { ThumbnailCache() }
 
+    LaunchedEffect(sharedPreload) {
+        if (sharedPreload.isNotEmpty()) {
+            val incoming = controller.consumeSharedPreloadFiles()
+            if (incoming.isNotEmpty()) {
+                pickedFiles = (pickedFiles + incoming).distinctBy { it.uri }
+            }
+        }
+    }
+
     fun refreshRequirements() {
         hasLocalNetPerm = PermissionHelper.hasLocalNetworkPermission(context)
         hasNearbyWifiPerm = PermissionHelper.hasNearbyWifiPermission(context)
+        hasNotifPerm = PermissionHelper.hasNotificationPermission(context)
         envBlockers = controller.checkEnvironmentRequirements().filterNot { it is TransportRequirement.Permission }
         if (hasLocalNetPerm) controller.startLanDiscovery()
     }
@@ -114,6 +130,19 @@ fun SendScreen(
         }
     }
 
+    val folderLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { treeUri ->
+        if (treeUri != null) {
+            scope.launch {
+                val resolved = withContext(Dispatchers.IO) {
+                    FilePickerHelper.resolveTreeUri(context, treeUri)
+                }
+                pickedFiles = (pickedFiles + resolved).distinctBy { it.uri }
+            }
+        }
+    }
+
     val cameraPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
@@ -136,7 +165,9 @@ fun SendScreen(
     DisposableEffect(Unit) {
         onDispose {
             controller.stopLanDiscovery()
-            controller.cancelActiveSession()
+            if (controller.sessionState.value is SessionUiState.Hosting) {
+                controller.cancelActiveSession()
+            }
         }
     }
 
@@ -200,6 +231,33 @@ fun SendScreen(
             ) {
                 Text(stringResource(R.string.pick_originals))
             }
+        }
+
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            OutlinedButton(
+                onClick = { folderLauncher.launch(null) },
+                modifier = Modifier.weight(1f).height(48.dp),
+            ) {
+                Text(stringResource(R.string.pick_folder))
+            }
+            OutlinedButton(
+                onClick = { showTextDialog = true },
+                modifier = Modifier.weight(1f).height(48.dp),
+            ) {
+                Text(stringResource(R.string.send_text_clipboard))
+            }
+        }
+
+        if (!hasNotifPerm && pickedFiles.isNotEmpty()) {
+            PermissionRationaleCard(
+                rationale = stringResource(R.string.rationale_notifications),
+                onRequest = {
+                    PermissionHelper.notificationPermissionNameOrNull()?.let {
+                        runtimePermLauncher.launch(it)
+                    }
+                },
+                onOpenSettings = { PermissionHelper.openAppSettings(context) },
+            )
         }
 
         if (pickedFiles.isNotEmpty()) {
@@ -399,5 +457,53 @@ fun SendScreen(
             }
         }
         Spacer(modifier = Modifier.height(12.dp))
+    }
+
+    if (showTextDialog) {
+        var textInput by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showTextDialog = false },
+            title = { Text(stringResource(R.string.send_text_dialog_title)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = textInput,
+                        onValueChange = { textInput = it },
+                        placeholder = { Text(stringResource(R.string.send_text_hint)) },
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            val clipText = cm?.primaryClip?.takeIf { it.itemCount > 0 }
+                                ?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                            if (clipText.isNotBlank()) textInput = clipText
+                        },
+                    ) {
+                        Text(stringResource(R.string.paste_clipboard))
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        FilePickerHelper.fromSharedText(textInput, pickedFiles.size + 1)?.let { item ->
+                            pickedFiles = (pickedFiles + item).distinctBy { it.uri }
+                        }
+                        showTextDialog = false
+                    },
+                    enabled = textInput.isNotBlank(),
+                ) {
+                    Text(stringResource(R.string.action_accept))
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showTextDialog = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+        )
     }
 }

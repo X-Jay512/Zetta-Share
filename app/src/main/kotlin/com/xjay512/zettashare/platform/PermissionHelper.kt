@@ -38,6 +38,17 @@ object PermissionHelper {
             Manifest.permission.CAMERA,
         ) == PackageManager.PERMISSION_GRANTED
 
+    fun hasNotificationPermission(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.POST_NOTIFICATIONS,
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun notificationPermissionNameOrNull(): String? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) Manifest.permission.POST_NOTIFICATIONS else null
+
     fun hasLegacyStorageWritePermission(context: Context): Boolean {
         if (Build.VERSION.SDK_INT > Build.VERSION_CODES.P) return true
         return ContextCompat.checkSelfPermission(

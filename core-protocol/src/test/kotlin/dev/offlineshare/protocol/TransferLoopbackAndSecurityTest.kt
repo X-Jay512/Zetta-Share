@@ -18,10 +18,12 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.io.RandomAccessFile
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.util.Random
 
 class TransferLoopbackAndSecurityTest {
@@ -281,6 +283,170 @@ class TransferLoopbackAndSecurityTest {
         }
     }
 
+    @Test
+    fun `partial resume skips verified prefix bytes and completes cleanly`() = runBlocking {
+        val destDir = tempFolder.newFolder("rx_resume")
+        val sink = ResumableTestSink(destDir, freeBytes = 10_000_000L)
+        val payload = ByteArray(900_000).also { Random(77L).nextBytes(it) }
+        val source = object : SendSourceItem {
+            override val offerItem = OfferItem(
+                itemId = 10L,
+                kind = OfferItemKind.FILE,
+                relativePath = "Movies/clip.mp4",
+                sizeBytes = payload.size.toLong(),
+                mtimeUtcMs = 1_700_123_456_000L,
+                mimeType = "video/mp4",
+            )
+            override fun openInputStream(): InputStream = ByteArrayInputStream(payload)
+        }
+
+        val partialBytes = 350_000
+        val partialDir = File(destDir, "Movies").apply { mkdirs() }
+        val partialFile = File(partialDir, "clip.mp4.partial")
+        partialFile.writeBytes(payload.copyOfRange(0, partialBytes))
+        sink.registerPartial("Movies/clip.mp4", partialFile, partialBytes.toLong())
+
+        val tokenStore = OneTimeTokenStore()
+        val issued = tokenStore.issue()
+        val engine = TransferEngine(bufferPool = BufferPool(64 * 1024, 4))
+
+        ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { server ->
+            val rxJob = async(Dispatchers.IO) {
+                server.accept().use { s ->
+                    val input = s.getInputStream().buffered()
+                    val output = s.getOutputStream().buffered()
+                    ProtocolHandshake.hostWithToken(input, output, "Rx", tokenStore)
+                    engine.receiveBatch(
+                        input = input,
+                        output = output,
+                        sink = sink,
+                        confirmOffer = { true },
+                        peerFingerprintHex = "peerfp01",
+                    )
+                }
+            }
+            val txResult = Socket(InetAddress.getLoopbackAddress(), server.localPort).use { s ->
+                val input = s.getInputStream().buffered()
+                val output = s.getOutputStream().buffered()
+                ProtocolHandshake.clientWithToken(input, output, "Tx", issued.token)
+                engine.sendBatch(input, output, listOf(source))
+            }
+            val rxResult = rxJob.await()
+
+            val expectedWireBytes = (payload.size - partialBytes).toLong()
+            assertEquals(expectedWireBytes, txResult.totalBytes)
+            assertEquals(expectedWireBytes, rxResult.totalBytes)
+            assertArrayEquals(payload, File(destDir, "Movies/clip.mp4").readBytes())
+        }
+    }
+
+    @Test
+    fun `partial resume falls back to offset zero when source bytes changed`() = runBlocking {
+        val destDir = tempFolder.newFolder("rx_resume_mismatch")
+        val sink = ResumableTestSink(destDir, freeBytes = 10_000_000L)
+        val oldPrefix = ByteArray(120_000) { 0x11 }
+        val newFullPayload = ByteArray(300_000).also { Random(88L).nextBytes(it) }
+        val source = object : SendSourceItem {
+            override val offerItem = OfferItem(
+                itemId = 11L,
+                kind = OfferItemKind.FILE,
+                relativePath = "edited.bin",
+                sizeBytes = newFullPayload.size.toLong(),
+                mtimeUtcMs = 1_700_000_000_000L,
+                mimeType = "application/octet-stream",
+            )
+            override fun openInputStream(): InputStream = ByteArrayInputStream(newFullPayload)
+        }
+
+        val partialFile = File(destDir, "edited.bin.partial")
+        partialFile.writeBytes(oldPrefix)
+        sink.registerPartial("edited.bin", partialFile, oldPrefix.size.toLong())
+
+        val tokenStore = OneTimeTokenStore()
+        val issued = tokenStore.issue()
+        val engine = TransferEngine(bufferPool = BufferPool(64 * 1024, 4))
+
+        ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { server ->
+            val rxJob = async(Dispatchers.IO) {
+                server.accept().use { s ->
+                    val input = s.getInputStream().buffered()
+                    val output = s.getOutputStream().buffered()
+                    ProtocolHandshake.hostWithToken(input, output, "Rx", tokenStore)
+                    engine.receiveBatch(
+                        input = input,
+                        output = output,
+                        sink = sink,
+                        confirmOffer = { true },
+                        peerFingerprintHex = "peerfp02",
+                    )
+                }
+            }
+            val txResult = Socket(InetAddress.getLoopbackAddress(), server.localPort).use { s ->
+                val input = s.getInputStream().buffered()
+                val output = s.getOutputStream().buffered()
+                ProtocolHandshake.clientWithToken(input, output, "Tx", issued.token)
+                engine.sendBatch(input, output, listOf(source))
+            }
+            val rxResult = rxJob.await()
+
+            assertEquals(newFullPayload.size.toLong(), txResult.totalBytes)
+            assertEquals(newFullPayload.size.toLong(), rxResult.totalBytes)
+            assertArrayEquals(newFullPayload, File(destDir, "edited.bin").readBytes())
+        }
+    }
+
+    @Test
+    fun `directory and text utf8 items transfer alongside regular files`() = runBlocking {
+        val destDir = tempFolder.newFolder("rx_dir_text")
+        val sink = FolderReceiveSink(destDir, freeBytes = 10_000_000L)
+        val createdDirs = mutableListOf<String>()
+        val trackingSink = object : ReceiveSink {
+            override fun availableFreeBytes(): Long = sink.availableFreeBytes()
+            override fun openWriter(item: OfferItem): ReceiveWriter = sink.openWriter(item)
+            override fun createDirectory(item: OfferItem) {
+                createdDirs += item.relativePath
+            }
+        }
+        val textMsg = "مرحبا من Zetta Share 👋".toByteArray(StandardCharsets.UTF_8)
+        val sources = listOf(
+            object : SendSourceItem {
+                override val offerItem = OfferItem(1L, OfferItemKind.DIRECTORY, "EmptyFolder/Nested", 0L, 0L, "inode/directory")
+                override fun openInputStream(): InputStream = ByteArrayInputStream(ByteArray(0))
+            },
+            object : SendSourceItem {
+                override val offerItem = OfferItem(2L, OfferItemKind.TEXT_UTF8, "note.txt", textMsg.size.toLong(), 0L, "text/plain")
+                override fun openInputStream(): InputStream = ByteArrayInputStream(textMsg)
+            },
+        )
+
+        val tokenStore = OneTimeTokenStore()
+        val issued = tokenStore.issue()
+        val engine = TransferEngine()
+
+        ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { server ->
+            val rxJob = async(Dispatchers.IO) {
+                server.accept().use { s ->
+                    val input = s.getInputStream().buffered()
+                    val output = s.getOutputStream().buffered()
+                    ProtocolHandshake.hostWithToken(input, output, "Rx", tokenStore)
+                    engine.receiveBatch(input, output, trackingSink, confirmOffer = { true })
+                }
+            }
+            val txRes = Socket(InetAddress.getLoopbackAddress(), server.localPort).use { s ->
+                val input = s.getInputStream().buffered()
+                val output = s.getOutputStream().buffered()
+                ProtocolHandshake.clientWithToken(input, output, "Tx", issued.token)
+                engine.sendBatch(input, output, sources)
+            }
+            val rxRes = rxJob.await()
+
+            assertEquals(1, txRes.filesTransferred)
+            assertEquals(1, rxRes.filesTransferred)
+            assertEquals(listOf("EmptyFolder/Nested"), createdDirs)
+            assertArrayEquals(textMsg, File(destDir, "note.txt").readBytes())
+        }
+    }
+
     private fun memorySource(id: Long, path: String, data: ByteArray): SendSourceItem =
         object : SendSourceItem {
             override val offerItem = OfferItem(
@@ -329,5 +495,86 @@ class TransferLoopbackAndSecurityTest {
                 }
             }
         }
+    }
+
+    private class ResumableTestSink(
+        private val root: File,
+        private val freeBytes: Long,
+    ) : ReceiveSink {
+        private val partials = HashMap<String, Pair<File, Long>>()
+
+        fun registerPartial(relPath: String, partial: File, bytes: Long) {
+            partials[relPath] = partial to bytes
+        }
+
+        override fun availableFreeBytes(): Long = freeBytes
+
+        override fun prepareResume(peerFingerprintHex: String, item: OfferItem): ResumePreparation? {
+            val (file, len) = partials[item.relativePath] ?: return null
+            if (!file.exists() || file.length() != len) return null
+            val md = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { md.update(it.readBytes()) }
+            return ResumePreparation(len, md.digest())
+        }
+
+        override fun openWriterForResume(
+            item: OfferItem,
+            resumeOffset: Long,
+            resetToZero: Boolean,
+        ): ReceiveWriter {
+            val segments = PathSanitizer.sanitizeRelativePath(item.relativePath)
+            val target = segments.fold(root) { acc, seg -> File(acc, seg) }
+            target.parentFile?.mkdirs()
+            val partial = partials[item.relativePath]?.first ?: File(target.parentFile, "${target.name}.partial")
+            if (resetToZero && partial.exists()) partial.delete()
+            val raf = RandomAccessFile(partial, "rw").apply {
+                seek(if (resetToZero) 0L else resumeOffset)
+            }
+            return object : ReceiveWriter {
+                override fun write(buffer: ByteArray, offset: Int, length: Int) {
+                    raf.write(buffer, offset, length)
+                }
+
+                override fun commit() {
+                    raf.fd.sync()
+                    raf.close()
+                    if (target.exists()) target.delete()
+                    check(partial.renameTo(target))
+                }
+
+                override fun abort() {
+                    runCatching { raf.close() }
+                    partial.delete()
+                }
+
+                override fun suspendForResume(persistedBytes: Long) {
+                    runCatching { raf.fd.sync() }
+                    runCatching { raf.close() }
+                }
+
+                override fun close() {
+                    runCatching { raf.close() }
+                }
+            }
+        }
+
+        override fun hashPartialPrefix(item: OfferItem, expectedBytes: Long, digest: MessageDigest): Boolean {
+            val file = partials[item.relativePath]?.first ?: return false
+            if (file.length() < expectedBytes) return false
+            file.inputStream().use { inp ->
+                val buf = ByteArray(16 * 1024)
+                var rem = expectedBytes
+                while (rem > 0) {
+                    val n = inp.read(buf, 0, minOf(buf.size.toLong(), rem).toInt())
+                    if (n < 0) return false
+                    digest.update(buf, 0, n)
+                    rem -= n
+                }
+            }
+            return true
+        }
+
+        override fun openWriter(item: OfferItem): ReceiveWriter =
+            openWriterForResume(item, 0L, resetToZero = true)
     }
 }

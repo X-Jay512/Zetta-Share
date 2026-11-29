@@ -20,15 +20,51 @@ interface SendSourceItem {
     fun openInputStream(): InputStream
 }
 
+data class ResumePreparation(
+    val resumeOffset: Long,
+    val partialSha256: ByteArray,
+) {
+    override fun equals(other: Any?): Boolean =
+        other is ResumePreparation &&
+            resumeOffset == other.resumeOffset &&
+            partialSha256.contentEquals(other.partialSha256)
+
+    override fun hashCode(): Int = 31 * resumeOffset.hashCode() + partialSha256.contentHashCode()
+}
+
 interface ReceiveWriter : Closeable {
     fun write(buffer: ByteArray, offset: Int, length: Int)
     fun commit()
     fun abort()
+
+    /**
+     * Preserves already-written partial bytes (e.g. on link drop or user cancel)
+     * so a subsequent session can resume from [persistedBytes].
+     */
+    fun suspendForResume(persistedBytes: Long) {
+        abort()
+    }
 }
 
 interface ReceiveSink {
     fun availableFreeBytes(): Long
     fun openWriter(item: OfferItem): ReceiveWriter
+
+    fun createDirectory(item: OfferItem) = Unit
+
+    fun prepareResume(peerFingerprintHex: String, item: OfferItem): ResumePreparation? = null
+
+    fun openWriterForResume(
+        item: OfferItem,
+        resumeOffset: Long,
+        resetToZero: Boolean = false,
+    ): ReceiveWriter = openWriter(item)
+
+    fun hashPartialPrefix(
+        item: OfferItem,
+        expectedBytes: Long,
+        digest: MessageDigest,
+    ): Boolean = false
 }
 
 enum class TransferDirection {
@@ -97,12 +133,13 @@ class TransferEngine(
             throw ProtocolException(ProtocolErrorCode.PROTOCOL_VIOLATION, "Receiver declined transfer")
         }
 
-        val acceptedIds = accept.items.map { it.itemId }.toSet()
-        val selectedSources = sources.filter { it.offerItem.itemId in acceptedIds }
+        val acceptedById = accept.items.associateBy { it.itemId }
+        val selectedSources = sources.filter { it.offerItem.itemId in acceptedById }
         val selectedTotalBytes = selectedSources.sumOf { it.offerItem.sizeBytes }
         val startNs = System.nanoTime()
         var lastUiEmitNs = 0L
-        var totalBytesSent = 0L
+        var totalWireBytesSent = 0L
+        var totalProgressBytes = 0L
 
         val ackResults = ConcurrentHashMap<Long, ProtocolMessage.Ack>()
         val remoteAbortError = AtomicReference<Throwable?>(null)
@@ -120,6 +157,7 @@ class TransferEngine(
             try {
                 val headerScratch = ByteArray(ProtocolConstants.FRAME_HEADER_BYTES + 12)
                 val sha = MessageDigest.getInstance("SHA-256")
+                val prefixSha = MessageDigest.getInstance("SHA-256")
                 val fileCount = selectedSources.size
 
                 for ((index, source) in selectedSources.withIndex()) {
@@ -129,10 +167,41 @@ class TransferEngine(
                         continue
                     }
 
+                    val acc = acceptedById[item.itemId]!!
                     sha.reset()
                     var fileOffset = 0L
+
                     bufferPool.withBuffer { buffer ->
-                        source.openInputStream().use { fileStream ->
+                        var fileStream = source.openInputStream()
+                        try {
+                            if (acc.resumeOffset in 1L..item.sizeBytes && acc.partialSha256.size == 32) {
+                                prefixSha.reset()
+                                var skipped = 0L
+                                var prefixOk = true
+                                while (skipped < acc.resumeOffset) {
+                                    val want = minOf(buffer.size.toLong(), acc.resumeOffset - skipped).toInt()
+                                    val n = fileStream.read(buffer, 0, want)
+                                    if (n < 0) {
+                                        prefixOk = false
+                                        break
+                                    }
+                                    if (n > 0) {
+                                        prefixSha.update(buffer, 0, n)
+                                        sha.update(buffer, 0, n)
+                                        skipped += n
+                                    }
+                                }
+                                if (prefixOk && SecurityPrimitives.constantTimeEquals(prefixSha.digest(), acc.partialSha256)) {
+                                    fileOffset = acc.resumeOffset
+                                    totalProgressBytes += acc.resumeOffset
+                                } else {
+                                    runCatching { fileStream.close() }
+                                    fileStream = source.openInputStream()
+                                    sha.reset()
+                                    fileOffset = 0L
+                                }
+                            }
+
                             while (true) {
                                 remoteAbortError.get()?.let { throw it }
                                 val read = fileStream.read(buffer, 0, buffer.size)
@@ -148,7 +217,8 @@ class TransferEngine(
                                         headerScratch = headerScratch,
                                     )
                                     fileOffset += read
-                                    totalBytesSent += read
+                                    totalWireBytesSent += read
+                                    totalProgressBytes += read
 
                                     val nowNs = System.nanoTime()
                                     if (nowNs - lastUiEmitNs >= progressMinIntervalMs * 1_000_000L) {
@@ -160,7 +230,8 @@ class TransferEngine(
                                                 index = index,
                                                 totalFiles = fileCount,
                                                 fileBytes = fileOffset,
-                                                totalTransferred = totalBytesSent,
+                                                totalProgressBytes = totalProgressBytes,
+                                                wireBytes = totalWireBytesSent,
                                                 totalBytes = selectedTotalBytes,
                                                 startNs = startNs,
                                                 nowNs = nowNs,
@@ -169,6 +240,8 @@ class TransferEngine(
                                     }
                                 }
                             }
+                        } finally {
+                            runCatching { fileStream.close() }
                         }
                     }
 
@@ -211,7 +284,7 @@ class TransferEngine(
         }
 
         val elapsedMs = maxOf(1L, (System.nanoTime() - startNs) / 1_000_000L)
-        val avgBps = (totalBytesSent * 1000L) / elapsedMs
+        val avgBps = (totalWireBytesSent * 1000L) / elapsedMs
         val lastItem = selectedSources.lastOrNull()?.offerItem
         if (lastItem != null) {
             onProgress(
@@ -222,17 +295,18 @@ class TransferEngine(
                     totalFiles = selectedSources.size,
                     currentFileBytes = lastItem.sizeBytes,
                     currentFileTotalBytes = lastItem.sizeBytes,
-                    totalBytesTransferred = totalBytesSent,
+                    totalBytesTransferred = totalProgressBytes.coerceAtMost(selectedTotalBytes),
                     totalBytes = selectedTotalBytes,
                     bytesPerSecond = avgBps,
                     completed = true,
                 ),
             )
         }
+        val transferredCount = selectedSources.count { it.offerItem.kind != OfferItemKind.DIRECTORY }
         TransferBatchResult(
             batchId = batchId,
-            filesTransferred = selectedSources.size,
-            totalBytes = totalBytesSent,
+            filesTransferred = transferredCount,
+            totalBytes = totalWireBytesSent,
             durationMs = elapsedMs,
             averageBytesPerSec = avgBps,
         )
@@ -243,21 +317,39 @@ class TransferEngine(
         output: OutputStream,
         sink: ReceiveSink,
         confirmOffer: suspend (ProtocolMessage.Offer) -> Boolean,
+        peerFingerprintHex: String = "",
         onProgress: (TransferProgress) -> Unit = {},
     ): TransferBatchResult = withContext(ioDispatcher) {
         val offerFrame = FrameCodec.readRawFrame(input)
         val offer = FrameCodec.decodeMessage(offerFrame) as? ProtocolMessage.Offer
             ?: throw ProtocolException(ProtocolErrorCode.PROTOCOL_VIOLATION, "Expected OFFER frame")
 
+        val resumePrepById = HashMap<Long, ResumePreparation>()
+        if (peerFingerprintHex.isNotEmpty()) {
+            for (item in offer.items) {
+                if (item.kind == OfferItemKind.FILE) {
+                    sink.prepareResume(peerFingerprintHex, item)?.let { prep ->
+                        if (prep.resumeOffset in 1L..item.sizeBytes && prep.partialSha256.size == 32) {
+                            resumePrepById[item.itemId] = prep
+                        }
+                    }
+                }
+            }
+        }
+
+        val neededRemainingBytes = offer.items.sumOf { item ->
+            val alreadyPersisted = resumePrepById[item.itemId]?.resumeOffset ?: 0L
+            (item.sizeBytes - alreadyPersisted).coerceAtLeast(0L)
+        }
         val available = sink.availableFreeBytes()
-        if (available < offer.totalBytes) {
+        if (available < neededRemainingBytes) {
             runCatching {
                 FrameCodec.writeMessage(
                     output,
                     ProtocolMessage.Error(
                         code = ProtocolErrorCode.DISK_FULL.code,
                         fatal = true,
-                        message = "Insufficient storage: need ${offer.totalBytes}, free $available",
+                        message = "Insufficient storage: need $neededRemainingBytes, free $available",
                     ),
                 )
             }
@@ -273,7 +365,17 @@ class TransferEngine(
             throw ProtocolException(ProtocolErrorCode.PROTOCOL_VIOLATION, "User declined incoming offer")
         }
 
-        val acceptedItems = offer.items.map { AcceptedItem(itemId = it.itemId, resumeOffset = 0L) }
+        val acceptedItems = offer.items.map { item ->
+            val prep = resumePrepById[item.itemId]
+            if (item.kind == OfferItemKind.DIRECTORY) {
+                runCatching { sink.createDirectory(item) }
+            }
+            AcceptedItem(
+                itemId = item.itemId,
+                resumeOffset = prep?.resumeOffset ?: 0L,
+                partialSha256 = prep?.partialSha256 ?: ByteArray(0),
+            )
+        }
         FrameCodec.writeMessage(
             output,
             ProtocolMessage.Accept(batchId = offer.batchId, accepted = true, items = acceptedItems),
@@ -283,7 +385,8 @@ class TransferEngine(
         val fileItems = offer.items.filter { it.kind != OfferItemKind.DIRECTORY }
         val expectedFiles = fileItems.size
         var receivedFiles = 0
-        var totalBytesReceived = 0L
+        var totalWireBytesReceived = 0L
+        var totalProgressBytes = 0L
         val startNs = System.nanoTime()
         var lastUiEmitNs = 0L
 
@@ -315,13 +418,30 @@ class TransferEngine(
                                 "DATA for unknown item $itemId",
                             )
                             if (activeItemId != itemId) {
-                                activeWriter?.abort()
+                                activeWriter?.suspendForResume(activeFileBytes)
                                 activeWriter?.close()
                                 activeItemId = itemId
                                 activeItemIndex = fileItems.indexOfFirst { it.itemId == itemId }.coerceAtLeast(0)
-                                activeWriter = sink.openWriter(item)
-                                activeFileBytes = 0L
+                                val plannedOffset = resumePrepById[itemId]?.resumeOffset ?: 0L
                                 sha.reset()
+                                if (plannedOffset > 0L && offset == plannedOffset) {
+                                    activeWriter = sink.openWriterForResume(item, plannedOffset, resetToZero = false)
+                                    val seeded = sink.hashPartialPrefix(item, plannedOffset, sha)
+                                    if (!seeded) {
+                                        throw ProtocolException(
+                                            ProtocolErrorCode.PROTOCOL_VIOLATION,
+                                            "Failed to hash resumed partial file for ${item.relativePath}",
+                                        )
+                                    }
+                                    activeFileBytes = plannedOffset
+                                    totalProgressBytes += plannedOffset
+                                } else if (plannedOffset > 0L && offset == 0L) {
+                                    activeWriter = sink.openWriterForResume(item, 0L, resetToZero = true)
+                                    activeFileBytes = 0L
+                                } else {
+                                    activeWriter = sink.openWriter(item)
+                                    activeFileBytes = 0L
+                                }
                             }
                             if (offset != activeFileBytes) {
                                 throw ProtocolException(
@@ -338,7 +458,8 @@ class TransferEngine(
                                 activeWriter?.write(poolBuffer, 0, toRead)
                                 remaining -= toRead
                                 activeFileBytes += toRead
-                                totalBytesReceived += toRead
+                                totalWireBytesReceived += toRead
+                                totalProgressBytes += toRead
                             }
 
                             val nowNs = System.nanoTime()
@@ -351,7 +472,8 @@ class TransferEngine(
                                         index = activeItemIndex,
                                         totalFiles = expectedFiles,
                                         fileBytes = activeFileBytes,
-                                        totalTransferred = totalBytesReceived,
+                                        totalProgressBytes = totalProgressBytes,
+                                        wireBytes = totalWireBytesReceived,
                                         totalBytes = offer.totalBytes,
                                         startNs = startNs,
                                         nowNs = nowNs,
@@ -370,14 +492,27 @@ class TransferEngine(
                                 ProtocolErrorCode.PROTOCOL_VIOLATION,
                                 "FILE_END for unknown item ${fileEnd.itemId}",
                             )
-                            if (activeItemId != fileEnd.itemId && fileEnd.totalBytesSent == 0L) {
-                                // Handle zero-byte files cleanly without requiring prior DATA frame.
-                                activeWriter?.abort()
-                                activeWriter?.close()
-                                activeItemId = fileEnd.itemId
-                                activeWriter = sink.openWriter(item)
-                                activeFileBytes = 0L
-                                sha.reset()
+                            if (activeItemId != fileEnd.itemId) {
+                                val plannedOffset = resumePrepById[fileEnd.itemId]?.resumeOffset ?: 0L
+                                if (fileEnd.totalBytesSent == 0L) {
+                                    activeWriter?.suspendForResume(activeFileBytes)
+                                    activeWriter?.close()
+                                    activeItemId = fileEnd.itemId
+                                    activeWriter = sink.openWriter(item)
+                                    activeFileBytes = 0L
+                                    sha.reset()
+                                } else if (plannedOffset == fileEnd.totalBytesSent) {
+                                    activeWriter?.suspendForResume(activeFileBytes)
+                                    activeWriter?.close()
+                                    activeItemId = fileEnd.itemId
+                                    activeWriter = sink.openWriterForResume(item, plannedOffset, resetToZero = false)
+                                    sha.reset()
+                                    check(sink.hashPartialPrefix(item, plannedOffset, sha)) {
+                                        "Failed to verify partial prefix for completed resume"
+                                    }
+                                    activeFileBytes = plannedOffset
+                                    totalProgressBytes += plannedOffset
+                                }
                             }
 
                             val computedSha = sha.digest()
@@ -445,13 +580,17 @@ class TransferEngine(
             }
             output.flush()
         } catch (t: Throwable) {
-            runCatching { activeWriter?.abort() }
+            if (activeFileBytes > 0L) {
+                runCatching { activeWriter?.suspendForResume(activeFileBytes) }
+            } else {
+                runCatching { activeWriter?.abort() }
+            }
             runCatching { activeWriter?.close() }
             throw t
         }
 
         val elapsedMs = maxOf(1L, (System.nanoTime() - startNs) / 1_000_000L)
-        val avgBps = (totalBytesReceived * 1000L) / elapsedMs
+        val avgBps = (totalWireBytesReceived * 1000L) / elapsedMs
         val lastItem = fileItems.lastOrNull()
         if (lastItem != null) {
             onProgress(
@@ -462,7 +601,7 @@ class TransferEngine(
                     totalFiles = expectedFiles,
                     currentFileBytes = lastItem.sizeBytes,
                     currentFileTotalBytes = lastItem.sizeBytes,
-                    totalBytesTransferred = totalBytesReceived,
+                    totalBytesTransferred = totalProgressBytes.coerceAtMost(offer.totalBytes),
                     totalBytes = offer.totalBytes,
                     bytesPerSecond = avgBps,
                     completed = true,
@@ -472,7 +611,7 @@ class TransferEngine(
         TransferBatchResult(
             batchId = offer.batchId,
             filesTransferred = receivedFiles,
-            totalBytes = totalBytesReceived,
+            totalBytes = totalWireBytesReceived,
             durationMs = elapsedMs,
             averageBytesPerSec = avgBps,
         )
@@ -529,13 +668,14 @@ class TransferEngine(
         index: Int,
         totalFiles: Int,
         fileBytes: Long,
-        totalTransferred: Long,
+        totalProgressBytes: Long,
+        wireBytes: Long,
         totalBytes: Long,
         startNs: Long,
         nowNs: Long,
     ): TransferProgress {
         val elapsedNs = maxOf(1L, nowNs - startNs)
-        val bps = (totalTransferred * 1_000_000_000L) / elapsedNs
+        val bps = (wireBytes * 1_000_000_000L) / elapsedNs
         return TransferProgress(
             direction = direction,
             currentFileName = item.relativePath,
@@ -543,7 +683,7 @@ class TransferEngine(
             totalFiles = totalFiles,
             currentFileBytes = fileBytes,
             currentFileTotalBytes = item.sizeBytes,
-            totalBytesTransferred = totalTransferred,
+            totalBytesTransferred = totalProgressBytes.coerceAtMost(totalBytes),
             totalBytes = totalBytes,
             bytesPerSecond = bps,
             completed = false,
