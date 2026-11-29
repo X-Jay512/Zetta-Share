@@ -6,15 +6,24 @@ import java.io.Closeable
 import java.io.InputStream
 import java.io.OutputStream
 
+enum class TransportBand {
+    AUTO,
+    BAND_2_4_GHZ,
+    BAND_5_GHZ,
+    BAND_6_GHZ,
+}
+
 /**
  * Abstract bidirectional byte channel produced by any [TransportAdapter].
- * In Phase 1, channels are wrapped in TLS (1.3 / 1.2 fallback) before passing to protocol handlers.
+ * Wrapped in TLS (1.3 / 1.2 fallback) before passing to protocol handlers.
  */
 interface DuplexChannel : Closeable {
     val transportType: BootstrapCandidateType
     val input: InputStream
     val output: OutputStream
     val peerDescription: String
+    val transportDisplayLabel: String
+        get() = transportType.name
 }
 
 sealed interface TransportRequirement {
@@ -47,6 +56,12 @@ data class HostingSession(
 interface TransportHostHandle : Closeable {
     val candidates: List<BootstrapCandidate>
     suspend fun accept(timeoutMs: Long): DuplexChannel
+
+    /**
+     * Stops accepting new connections without tearing down the underlying direct radio link
+     * (used once a client channel has been handed off and owns link lifetime via onCloseHook).
+     */
+    fun closeAcceptingKeepLink() = close()
 }
 
 data class CandidateFailureLog(

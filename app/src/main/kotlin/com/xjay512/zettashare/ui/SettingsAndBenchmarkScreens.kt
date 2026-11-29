@@ -1,5 +1,6 @@
 package com.xjay512.zettashare.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -15,6 +16,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -36,6 +38,7 @@ import com.xjay512.zettashare.R
 import com.xjay512.zettashare.benchmark.BenchmarkReport
 import com.xjay512.zettashare.benchmark.BenchmarkRunner
 import com.xjay512.zettashare.transfer.ZettaShareSessionController
+import dev.offlineshare.transport.TransportPreference
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -49,7 +52,9 @@ fun SettingsScreen(
     modifier: Modifier = Modifier,
 ) {
     val nickname by controller.deviceNickname.collectAsStateWithLifecycle()
+    val transportPreference by controller.transportPreference.collectAsStateWithLifecycle()
     var editingName by remember(nickname) { mutableStateOf(nickname) }
+    var showAdvancedTransport by remember { mutableStateOf(false) }
     val localIps = remember { controller.getLocalIpsSummary() }
 
     Column(
@@ -116,6 +121,53 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace,
                 )
+            }
+        }
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showAdvancedTransport = !showAdvancedTransport },
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(stringResource(R.string.advanced_transport_title), style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = stringResource(R.string.advanced_transport_subtitle),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    TextButton(onClick = { showAdvancedTransport = !showAdvancedTransport }) {
+                        Text(if (showAdvancedTransport) "Hide" else "Configure")
+                    }
+                }
+                if (showAdvancedTransport) {
+                    val options = listOf(
+                        TransportPreference.AUTO to stringResource(R.string.transport_auto),
+                        TransportPreference.LAN_ONLY to stringResource(R.string.transport_lan_only),
+                        TransportPreference.WIFI_DIRECT_ONLY to stringResource(R.string.transport_wifi_direct_only),
+                        TransportPreference.LOCAL_HOTSPOT_ONLY to stringResource(R.string.transport_hotspot_only),
+                    )
+                    for ((pref, label) in options) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { controller.setTransportPreference(pref) }
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(
+                                selected = transportPreference == pref,
+                                onClick = { controller.setTransportPreference(pref) },
+                            )
+                            Text(text = label, style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                }
             }
         }
 

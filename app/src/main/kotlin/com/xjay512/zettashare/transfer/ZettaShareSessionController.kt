@@ -7,6 +7,8 @@ import android.os.PowerManager
 import com.xjay512.zettashare.media.FilePickerHelper
 import com.xjay512.zettashare.media.MediaStoreFileSaver
 import com.xjay512.zettashare.media.PickedFile
+import dev.offlineshare.protocol.BootstrapCandidate
+import dev.offlineshare.protocol.BootstrapCandidateType
 import dev.offlineshare.protocol.BootstrapPayload
 import dev.offlineshare.protocol.BufferPool
 import dev.offlineshare.protocol.OneTimeTokenStore
@@ -22,13 +24,19 @@ import dev.offlineshare.transport.CandidateFailureLog
 import dev.offlineshare.transport.ConnectionManager
 import dev.offlineshare.transport.DeviceIdentity
 import dev.offlineshare.transport.DiscoveredLanPeer
+import dev.offlineshare.transport.DuplexChannel
+import dev.offlineshare.transport.HostSnapshot
 import dev.offlineshare.transport.HostingSession
 import dev.offlineshare.transport.IdentityManager
-import dev.offlineshare.transport.LanHostHandle
 import dev.offlineshare.transport.LanTcpTransport
+import dev.offlineshare.transport.LocalHotspotTransport
+import dev.offlineshare.transport.MultiTransportHostHandle
 import dev.offlineshare.transport.TlsDuplexChannel
 import dev.offlineshare.transport.TlsTrustPolicy
+import dev.offlineshare.transport.TransportHostUnavailableException
+import dev.offlineshare.transport.TransportPreference
 import dev.offlineshare.transport.TransportRequirement
+import dev.offlineshare.transport.WifiDirectTransport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -39,12 +47,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayInputStream
-import java.io.InputStream
+import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicReference
 
 data class PendingOfferUi(
@@ -58,9 +64,15 @@ data class PendingSasUi(
     val sixDigitCode: String,
 )
 
+data class PendingManualWifiJoinUi(
+    val ssid: String,
+    val passphrase: String,
+)
+
 data class HostQrState(
     val qrText: String,
     val endpointLabel: String,
+    val transportSummary: String,
     val expiresInSec: Int,
     val reverseMode: Boolean,
     val missingRequirements: List<TransportRequirement> = emptyList(),
@@ -69,7 +81,8 @@ data class HostQrState(
 sealed interface SessionUiState {
     data object Idle : SessionUiState
     data class Hosting(val qr: HostQrState?) : SessionUiState
-    data object Connecting : SessionUiState
+    data class Connecting(val stageLabel: String? = null) : SessionUiState
+    data class AwaitingManualWifiJoin(val prompt: PendingManualWifiJoinUi) : SessionUiState
     data class AwaitingSasConfirm(val sas: PendingSasUi) : SessionUiState
     data class AwaitingOfferConfirm(val pending: PendingOfferUi) : SessionUiState
     data class Transferring(
@@ -105,7 +118,15 @@ class ZettaShareSessionController(
     private val fileSaver = MediaStoreFileSaver(appContext)
 
     val lanTransport = LanTcpTransport(appContext) { getOrCreateIdentitySync() }
-    private val connectionManager = ConnectionManager(listOf(lanTransport))
+    val localHotspotTransport = LocalHotspotTransport(appContext) { getOrCreateIdentitySync() }
+    val wifiDirectTransport = WifiDirectTransport(
+        context = appContext,
+        identityProvider = { getOrCreateIdentitySync() },
+        hotspotJoinFallback = localHotspotTransport,
+    )
+    private val connectionManager = ConnectionManager(
+        listOf(lanTransport, wifiDirectTransport, localHotspotTransport),
+    )
 
     private val _sessionState = MutableStateFlow<SessionUiState>(SessionUiState.Idle)
     val sessionState: StateFlow<SessionUiState> = _sessionState.asStateFlow()
@@ -116,19 +137,27 @@ class ZettaShareSessionController(
     private val _deviceNickname = MutableStateFlow(Build.MODEL?.takeIf { it.isNotBlank() }?.take(32) ?: "Android")
     val deviceNickname: StateFlow<String> = _deviceNickname.asStateFlow()
 
+    private val _transportPreference = MutableStateFlow(TransportPreference.AUTO)
+    val transportPreference: StateFlow<TransportPreference> = _transportPreference.asStateFlow()
+
     private var activeJob: Job? = null
     private var discoveryJob: Job? = null
-    private var activeHostHandle: LanHostHandle? = null
-    private var activeChannel: TlsDuplexChannel? = null
+    private var activeHostHandle: MultiTransportHostHandle? = null
+    private var activeChannel: DuplexChannel? = null
 
     private var offerDecision: CompletableDeferred<Boolean>? = null
     private var sasDecision: CompletableDeferred<Boolean>? = null
+    private var manualWifiDecision: CompletableDeferred<Boolean>? = null
 
     fun setNickname(name: String) {
         val cleaned = name.trim().take(ProtocolConstants.MAX_BOOTSTRAP_NICKNAME_BYTES)
         if (cleaned.isNotEmpty()) {
             _deviceNickname.value = cleaned
         }
+    }
+
+    fun setTransportPreference(preference: TransportPreference) {
+        _transportPreference.value = preference
     }
 
     fun startLanDiscovery() {
@@ -147,184 +176,135 @@ class ZettaShareSessionController(
         discoveryJob = null
     }
 
-    fun checkLanRequirements(): List<TransportRequirement> = lanTransport.missingRequirements()
+    fun checkEnvironmentRequirements(): List<TransportRequirement> =
+        connectionManager.collectMissingRequirements(_transportPreference.value)
 
     fun getLocalIpsSummary(): List<String> =
         lanTransport.enumerateLocalIpv4Addresses().mapNotNull { it.hostAddress }
 
     /**
-     * Starts Receive host immediately when Receive screen opens, publishes QR payload,
-     * and tears down cleanly when cancelled or finished.
+     * Starts multi-transport Receive host (LAN TCP + Wi-Fi Direct / LocalOnlyHotspot),
+     * refreshing QR live as radios bring up candidates.
      */
     fun startReceiveHosting(useAppLinkFormat: Boolean = true) {
-        cancelActiveSession()
-        activeJob = scope.launch {
-            val missing = lanTransport.missingRequirements()
-            val blocking = missing.filter { it !is TransportRequirement.ActiveVpnConflict }
-            if (blocking.isNotEmpty()) {
-                _sessionState.value = SessionUiState.Failed(
-                    message = "Missing requirements to host on local network",
-                    missingRequirements = missing,
-                )
-                return@launch
-            }
-
-            try {
-                val identity = withContext(Dispatchers.IO) { getOrCreateIdentitySync() }
-                val issued = tokenStore.issue()
-                val handle = lanTransport.hostWithPolicy(
-                    session = HostingSession(issued.sessionId, serviceName = _deviceNickname.value),
-                    captureClientCert = true,
-                )
-                activeHostHandle = handle
-
-                if (handle.candidates.isEmpty()) {
-                    _sessionState.value = SessionUiState.Failed(
-                        message = "No local Wi-Fi or hotspot IP available",
-                        missingRequirements = listOf(TransportRequirement.WifiDisabled),
-                    )
-                    handle.close()
-                    return@launch
-                }
-
-                val payload = BootstrapPayload(
-                    flags = 0x01,
-                    sessionId = issued.sessionId,
-                    token = issued.token,
-                    certFingerprintSha256 = identity.fingerprintSha256,
-                    expiryEpochSec = issued.expiryEpochSec,
-                    nickname = _deviceNickname.value,
-                    candidates = handle.candidates,
-                )
-                val qrText = payload.encodeQrText(if (useAppLinkFormat) LINK_BASE else null)
-                val ipSummary = getLocalIpsSummary().firstOrNull() ?: "0.0.0.0"
-                val endpoint = "$ipSummary:${handle.localPort}"
-
-                val countdownJob = launch {
-                    while (isActive) {
-                        val rem = (issued.expiryEpochSec - System.currentTimeMillis() / 1000L).toInt()
-                        if (rem <= 0) {
-                            handle.close()
-                            break
-                        }
-                        _sessionState.value = SessionUiState.Hosting(
-                            HostQrState(
-                                qrText = qrText,
-                                endpointLabel = endpoint,
-                                expiresInSec = rem,
-                                reverseMode = false,
-                                missingRequirements = missing,
-                            ),
-                        )
-                        delay(1_000L)
-                    }
-                }
-
-                val channel = try {
-                    handle.accept(timeoutMs = ProtocolConstants.BOOTSTRAP_TTL_SECONDS * 1000L) as TlsDuplexChannel
-                } finally {
-                    countdownJob.cancel()
-                    handle.close()
-                    activeHostHandle = null
-                }
-
-                activeChannel = channel
-                runHostReceiveOrSasSession(channel)
-            } catch (_: CancellationException) {
-                _sessionState.value = SessionUiState.Idle
-            } catch (t: Throwable) {
-                _sessionState.value = SessionUiState.Failed(t.message ?: "Receive host failed")
-            } finally {
-                cleanupHandles()
-            }
-        }
+        startMultiHostingSession(
+            reverseSendFiles = null,
+            useAppLinkFormat = useAppLinkFormat,
+        )
     }
 
     /**
-     * Reverse QR flow: Sender hosts and shows QR; Receiver scans and connects to pull files.
+     * Reverse QR flow: Sender hosts across available transports and shows live-updating QR;
+     * Receiver scans and connects to pull files.
      */
     fun startReverseSendHosting(files: List<PickedFile>, useAppLinkFormat: Boolean = true) {
         if (files.isEmpty()) return
+        startMultiHostingSession(
+            reverseSendFiles = files,
+            useAppLinkFormat = useAppLinkFormat,
+        )
+    }
+
+    private fun startMultiHostingSession(
+        reverseSendFiles: List<PickedFile>?,
+        useAppLinkFormat: Boolean,
+    ) {
+        val isReverse = reverseSendFiles != null
         cancelActiveSession()
         activeJob = scope.launch {
-            val missing = lanTransport.missingRequirements()
-            val blocking = missing.filter { it !is TransportRequirement.ActiveVpnConflict }
-            if (blocking.isNotEmpty()) {
-                _sessionState.value = SessionUiState.Failed(
-                    message = "Missing requirements to host on local network",
-                    missingRequirements = missing,
-                )
-                return@launch
-            }
-
+            _sessionState.value = SessionUiState.Hosting(null)
             try {
                 val identity = withContext(Dispatchers.IO) { getOrCreateIdentitySync() }
                 val issued = tokenStore.issue()
-                val handle = lanTransport.hostWithPolicy(
+                val pref = _transportPreference.value
+                val latestSnapshot = AtomicReference<HostSnapshot?>(null)
+                val ttlMs = ProtocolConstants.BOOTSTRAP_TTL_SECONDS * 1000L
+
+                val multi = connectionManager.startMultiTransportHost(
                     session = HostingSession(issued.sessionId, serviceName = _deviceNickname.value),
-                    captureClientCert = false,
+                    captureClientCert = !isReverse,
+                    preference = pref,
+                    acceptTimeoutMs = ttlMs,
+                    onSnapshotChanged = { snap -> latestSnapshot.set(snap) },
                 )
-                activeHostHandle = handle
-
-                if (handle.candidates.isEmpty()) {
-                    _sessionState.value = SessionUiState.Failed(
-                        message = "No local Wi-Fi or hotspot IP available",
-                        missingRequirements = listOf(TransportRequirement.WifiDisabled),
-                    )
-                    return@launch
-                }
-
-                val payload = BootstrapPayload(
-                    flags = 0x00, // Sender is hosting (reverse QR)
-                    sessionId = issued.sessionId,
-                    token = issued.token,
-                    certFingerprintSha256 = identity.fingerprintSha256,
-                    expiryEpochSec = issued.expiryEpochSec,
-                    nickname = _deviceNickname.value,
-                    candidates = handle.candidates,
-                )
-                val qrText = payload.encodeQrText(if (useAppLinkFormat) LINK_BASE else null)
-                val endpoint = "${getLocalIpsSummary().firstOrNull() ?: "0.0.0.0"}:${handle.localPort}"
+                activeHostHandle = multi
 
                 val countdownJob = launch {
+                    var cachedSnap: HostSnapshot? = null
+                    var cachedQr: HostQrState? = null
+                    val flags = if (isReverse) 0x00 else 0x01
+                    val linkPrefix = if (useAppLinkFormat) LINK_BASE else null
+
                     while (isActive) {
                         val rem = (issued.expiryEpochSec - System.currentTimeMillis() / 1000L).toInt()
                         if (rem <= 0) {
-                            handle.close()
+                            multi.close()
                             break
                         }
-                        _sessionState.value = SessionUiState.Hosting(
-                            HostQrState(
-                                qrText = qrText,
-                                endpointLabel = endpoint,
-                                expiresInSec = rem,
-                                reverseMode = true,
-                                missingRequirements = missing,
-                            ),
-                        )
-                        delay(1_000L)
+                        val snap = latestSnapshot.get()
+                        if (snap != null && snap.candidates.isNotEmpty()) {
+                            if (snap !== cachedSnap || cachedQr == null) {
+                                cachedSnap = snap
+                                val payload = BootstrapPayload(
+                                    flags = flags,
+                                    sessionId = issued.sessionId,
+                                    token = issued.token,
+                                    certFingerprintSha256 = identity.fingerprintSha256,
+                                    expiryEpochSec = issued.expiryEpochSec,
+                                    nickname = _deviceNickname.value,
+                                    candidates = snap.candidates,
+                                )
+                                cachedQr = HostQrState(
+                                    qrText = payload.encodeQrText(linkPrefix),
+                                    endpointLabel = summarizeCandidatesEndpoint(snap.candidates),
+                                    transportSummary = snap.activeTransportLabels.joinToString(" + "),
+                                    expiresInSec = rem,
+                                    reverseMode = isReverse,
+                                    missingRequirements = snap.missingRequirements,
+                                )
+                            }
+                            _sessionState.value = SessionUiState.Hosting(cachedQr.copy(expiresInSec = rem))
+                        } else if (snap != null && snap.setupFinished && snap.candidates.isEmpty()) {
+                            break
+                        }
+                        delay(250L)
                     }
                 }
 
                 val channel = try {
-                    handle.accept(timeoutMs = ProtocolConstants.BOOTSTRAP_TTL_SECONDS * 1000L) as TlsDuplexChannel
+                    multi.acceptFirstClient(ttlMs)
                 } finally {
                     countdownJob.cancel()
-                    handle.close()
-                    activeHostHandle = null
                 }
 
                 activeChannel = channel
-                withTransferLocks {
-                    withContext(Dispatchers.IO) {
-                        ProtocolHandshake.hostWithToken(channel.input, channel.output, _deviceNickname.value, tokenStore)
+                if (reverseSendFiles == null) {
+                    runHostReceiveOrSasSession(channel)
+                } else {
+                    withTransferLocks {
+                        withContext(Dispatchers.IO) {
+                            ProtocolHandshake.hostWithToken(
+                                channel.input,
+                                channel.output,
+                                _deviceNickname.value,
+                                tokenStore,
+                            )
+                        }
+                        sendPickedFilesOverChannel(channel, reverseSendFiles)
                     }
-                    sendPickedFilesOverChannel(channel, files)
                 }
             } catch (_: CancellationException) {
                 _sessionState.value = SessionUiState.Idle
+            } catch (e: TransportHostUnavailableException) {
+                _sessionState.value = SessionUiState.Failed(
+                    message = "Could not start hosting on any enabled transport",
+                    logs = e.failureLogs,
+                    missingRequirements = e.missingRequirements,
+                )
             } catch (t: Throwable) {
-                _sessionState.value = SessionUiState.Failed(t.message ?: "Reverse send failed")
+                _sessionState.value = SessionUiState.Failed(
+                    message = t.message ?: if (isReverse) "Reverse send failed" else "Receive host failed",
+                )
             } finally {
                 cleanupHandles()
             }
@@ -333,11 +313,13 @@ class ZettaShareSessionController(
 
     /**
      * Standard QR flow: Sender scans Receiver's QR (or Reverse QR receiver scans Sender's QR).
+     * Automatically tries LAN TCP (1.5s) -> Wi-Fi Direct -> LocalOnlyHotspot according to priority
+     * or user Transport Override.
      */
     fun connectFromScannedQr(qrText: String, filesToSendIfSender: List<PickedFile>) {
         cancelActiveSession()
         activeJob = scope.launch {
-            _sessionState.value = SessionUiState.Connecting
+            _sessionState.value = SessionUiState.Connecting()
             try {
                 val payload = BootstrapPayload.decodeQrText(qrText)
                 val nowSec = System.currentTimeMillis() / 1000L
@@ -349,12 +331,29 @@ class ZettaShareSessionController(
                 val connResult = connectionManager.connectToCandidates(
                     candidates = payload.candidates,
                     trustPolicy = TlsTrustPolicy.PinnedSha256(payload.certFingerprintSha256),
+                    preference = _transportPreference.value,
+                    onAttemptProgress = { type ->
+                        _sessionState.value = SessionUiState.Connecting(displayAttemptLabel(type))
+                    },
+                    onManualWifiJoinPrompt = { ssid, passphrase ->
+                        val d = CompletableDeferred<Boolean>()
+                        manualWifiDecision = d
+                        _sessionState.value = SessionUiState.AwaitingManualWifiJoin(
+                            PendingManualWifiJoinUi(ssid, passphrase),
+                        )
+                        val proceed = d.await()
+                        if (proceed) {
+                            _sessionState.value = SessionUiState.Connecting("Local Hotspot (Wi-Fi Join)")
+                        }
+                        proceed
+                    },
                 )
                 val channel = connResult.channel
                 if (channel == null) {
                     _sessionState.value = SessionUiState.Failed(
-                        message = "Could not reach peer over existing network (possible router isolation)",
+                        message = "Could not connect over any available transport",
                         logs = connResult.failureLogs,
+                        missingRequirements = connResult.missingRequirements,
                     )
                     return@launch
                 }
@@ -397,7 +396,7 @@ class ZettaShareSessionController(
         if (files.isEmpty()) return
         cancelActiveSession()
         activeJob = scope.launch {
-            _sessionState.value = SessionUiState.Connecting
+            _sessionState.value = SessionUiState.Connecting("LAN Wi-Fi (TLS)")
             try {
                 val channel = lanTransport.connectWithPolicy(
                     hostIp = hostIp.trim(),
@@ -436,6 +435,11 @@ class ZettaShareSessionController(
         }
     }
 
+    fun respondToManualWifiJoin(accepted: Boolean) {
+        manualWifiDecision?.complete(accepted)
+        manualWifiDecision = null
+    }
+
     fun respondToSas(accepted: Boolean) {
         sasDecision?.complete(accepted)
         sasDecision = null
@@ -447,20 +451,21 @@ class ZettaShareSessionController(
     }
 
     fun cancelActiveSession() {
+        manualWifiDecision?.cancel()
+        manualWifiDecision = null
         sasDecision?.cancel()
+        sasDecision = null
         offerDecision?.cancel()
+        offerDecision = null
         activeJob?.cancel()
         activeJob = null
         cleanupHandles()
         _sessionState.value = SessionUiState.Idle
     }
 
-    private suspend fun runHostReceiveOrSasSession(channel: TlsDuplexChannel) {
+    private suspend fun runHostReceiveOrSasSession(channel: DuplexChannel) {
         withTransferLocks {
-            // Inspect first HELLO to decide whether peer came via QR token or Manual SAS!
-            // Both modes share TLS transport cleanly.
             val peerIdentity = withContext(Dispatchers.IO) {
-                // Peak/read HELLO directly: tokenStore checks 16-byte token vs 32-byte SAS commit.
                 val frame = dev.offlineshare.protocol.FrameCodec.readRawFrame(channel.input)
                 val hello = dev.offlineshare.protocol.FrameCodec.decodeMessage(frame) as? ProtocolMessage.Hello
                     ?: throw ProtocolException(
@@ -503,7 +508,11 @@ class ZettaShareSessionController(
                         )
                     }
                     dev.offlineshare.protocol.AuthMode.SAS_COMMIT -> {
-                        val peerFp = channel.peerCertFingerprintSha256 ?: throw ProtocolException(
+                        val tlsChannel = channel as? TlsDuplexChannel ?: throw ProtocolException(
+                            dev.offlineshare.protocol.ProtocolErrorCode.UNAUTHENTICATED,
+                            "TLS certificate required for SAS mode",
+                        )
+                        val peerFp = tlsChannel.peerCertFingerprintSha256 ?: throw ProtocolException(
                             dev.offlineshare.protocol.ProtocolErrorCode.UNAUTHENTICATED,
                             "Client cert required for SAS mode",
                         )
@@ -540,7 +549,7 @@ class ZettaShareSessionController(
                             initiatorNonce = reveal.nonceA,
                             responderNonce = nonceB,
                             initiatorCertFpSha256 = peerFp,
-                            responderCertFpSha256 = channel.localCertFingerprintSha256,
+                            responderCertFpSha256 = tlsChannel.localCertFingerprintSha256,
                         )
                         val d = CompletableDeferred<Boolean>()
                         sasDecision = d
@@ -573,35 +582,37 @@ class ZettaShareSessionController(
     }
 
     private suspend fun sendPickedFilesOverChannel(
-        channel: TlsDuplexChannel,
+        channel: DuplexChannel,
         files: List<PickedFile>,
     ) {
         val sources = FilePickerHelper.toSendSources(files, appContext.contentResolver)
+        val label = channel.transportDisplayLabel
         val result = engine.sendBatch(
             input = channel.input,
             output = channel.output,
             sources = sources,
         ) { progress ->
-            val slowHint = isSlowLan(progress.totalBytesTransferred, progress.bytesPerSecond)
+            val slowHint = isSlowLan(channel, progress.totalBytesTransferred, progress.bytesPerSecond)
             _sessionState.value = SessionUiState.Transferring(
                 progress = progress,
-                transportLabel = "LAN TCP (TLS)",
+                transportLabel = label,
                 slowLanHint = slowHint,
             )
         }
-        val slowFinal = isSlowLan(result.totalBytes, result.averageBytesPerSec)
+        val slowFinal = isSlowLan(channel, result.totalBytes, result.averageBytesPerSec)
         _sessionState.value = SessionUiState.Completed(
             direction = TransferDirection.SENDING,
             result = result,
-            transportLabel = "LAN TCP (TLS)",
+            transportLabel = label,
             slowLanHint = slowFinal,
         )
     }
 
     private suspend fun receiveOverChannel(
-        channel: TlsDuplexChannel,
+        channel: DuplexChannel,
         peerName: String,
     ) {
+        val label = channel.transportDisplayLabel
         val result = engine.receiveBatch(
             input = channel.input,
             output = channel.output,
@@ -621,20 +632,47 @@ class ZettaShareSessionController(
         ) { progress ->
             _sessionState.value = SessionUiState.Transferring(
                 progress = progress,
-                transportLabel = "LAN TCP (TLS)",
-                slowLanHint = isSlowLan(progress.totalBytesTransferred, progress.bytesPerSecond),
+                transportLabel = label,
+                slowLanHint = isSlowLan(channel, progress.totalBytesTransferred, progress.bytesPerSecond),
             )
         }
         _sessionState.value = SessionUiState.Completed(
             direction = TransferDirection.RECEIVING,
             result = result,
-            transportLabel = "LAN TCP (TLS)",
-            slowLanHint = isSlowLan(result.totalBytes, result.averageBytesPerSec),
+            transportLabel = label,
+            slowLanHint = isSlowLan(channel, result.totalBytes, result.averageBytesPerSec),
         )
     }
 
-    private fun isSlowLan(bytesTransferred: Long, bytesPerSec: Long): Boolean =
-        bytesTransferred >= 20L * 1024L * 1024L && bytesPerSec in 1L until (4L * 1024L * 1024L)
+    private fun isSlowLan(channel: DuplexChannel, bytesTransferred: Long, bytesPerSec: Long): Boolean =
+        channel.transportType == BootstrapCandidateType.LAN_IPV4_TCP &&
+            bytesTransferred >= 20L * 1024L * 1024L &&
+            bytesPerSec in 1L until (4L * 1024L * 1024L)
+
+    private fun summarizeCandidatesEndpoint(candidates: List<BootstrapCandidate>): String {
+        val count = candidates.size
+        val lan = candidates.filterIsInstance<BootstrapCandidate.LanIpv4Tcp>().firstOrNull()
+        if (lan != null) {
+            val ip = runCatching { InetAddress.getByAddress(lan.addressBytes).hostAddress }.getOrNull() ?: "0.0.0.0"
+            return "$ip:${lan.port} • $count routes"
+        }
+        val wfd = candidates.filterIsInstance<BootstrapCandidate.WifiDirect>().firstOrNull()
+        if (wfd != null) {
+            return "P2P :${wfd.port} • $count routes"
+        }
+        val hs = candidates.filterIsInstance<BootstrapCandidate.LocalHotspot>().firstOrNull()
+        if (hs != null) {
+            return "Hotspot :${hs.port}"
+        }
+        return "$count routes"
+    }
+
+    private fun displayAttemptLabel(type: BootstrapCandidateType): String = when (type) {
+        BootstrapCandidateType.LAN_IPV4_TCP, BootstrapCandidateType.LAN_IPV6_TCP -> "LAN Wi-Fi (TLS)"
+        BootstrapCandidateType.WIFI_DIRECT -> "Wi-Fi Direct"
+        BootstrapCandidateType.LOCAL_HOTSPOT -> "Local Hotspot"
+        else -> type.name
+    }
 
     private suspend inline fun <T> withTransferLocks(block: () -> T): T {
         val pm = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -662,10 +700,10 @@ class ZettaShareSessionController(
     }
 
     private fun cleanupHandles() {
-        runCatching { activeHostHandle?.close() }
-        activeHostHandle = null
         runCatching { activeChannel?.close() }
         activeChannel = null
+        runCatching { activeHostHandle?.close() }
+        activeHostHandle = null
     }
 
     private fun getOrCreateIdentitySync(): DeviceIdentity {

@@ -25,6 +25,8 @@ class TlsDuplexChannel(
     override val peerDescription: String,
     val localCertFingerprintSha256: ByteArray,
     val peerCertFingerprintSha256: ByteArray?,
+    override val transportDisplayLabel: String = "TLS",
+    private val onCloseHook: (() -> Unit)? = null,
 ) : DuplexChannel {
     override val input: InputStream = socket.inputStream.buffered(64 * 1024)
     override val output: OutputStream = socket.outputStream.buffered(64 * 1024)
@@ -32,6 +34,32 @@ class TlsDuplexChannel(
     override fun close() {
         runCatching { output.flush() }
         runCatching { socket.close() }
+        runCatching { onCloseHook?.invoke() }
+    }
+
+    internal fun withLifecycle(
+        displayLabel: String = transportDisplayLabel,
+        closeHook: (() -> Unit)? = null,
+    ): TlsDuplexChannel {
+        val combinedHook: (() -> Unit)? = when {
+            onCloseHook == null -> closeHook
+            closeHook == null -> onCloseHook
+            else -> {
+                {
+                    runCatching { closeHook.invoke() }
+                    runCatching { onCloseHook?.invoke() }
+                }
+            }
+        }
+        return TlsDuplexChannel(
+            transportType = transportType,
+            socket = socket,
+            peerDescription = peerDescription,
+            localCertFingerprintSha256 = localCertFingerprintSha256,
+            peerCertFingerprintSha256 = peerCertFingerprintSha256,
+            transportDisplayLabel = displayLabel,
+            onCloseHook = combinedHook,
+        )
     }
 }
 
@@ -130,6 +158,7 @@ object TlsChannelFactory {
         timeoutMs: Int,
         trustPolicy: TlsTrustPolicy,
         socketFactory: SocketFactory = SocketFactory.getDefault(),
+        localBindAddress: java.net.InetAddress? = null,
     ): TlsDuplexChannel {
         val capturedFp = AtomicReference<ByteArray?>(null)
         val tm = when (trustPolicy) {
@@ -142,6 +171,9 @@ object TlsChannelFactory {
         val rawSocket = socketFactory.createSocket()
         try {
             configureRawSocket(rawSocket, timeoutMs)
+            if (localBindAddress != null) {
+                rawSocket.bind(InetSocketAddress(localBindAddress, 0))
+            }
             rawSocket.connect(InetSocketAddress(host, port), timeoutMs)
             val sslSocket = ctx.socketFactory.createSocket(rawSocket, host, port, true) as SSLSocket
             configureProtocolsAndCiphers(

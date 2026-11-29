@@ -80,7 +80,7 @@ class LanTcpTransport(
         if (findActiveVpnNetwork() != null) {
             missing += TransportRequirement.ActiveVpnConflict
         }
-        if (enumerateLocalIpv4Addresses().isEmpty()) {
+        if (enumerateLocalIpv4Addresses().isEmpty() && !NetworkRequirements.isWifiEnabled(context)) {
             missing += TransportRequirement.WifiDisabled
         }
         return missing
@@ -178,7 +178,7 @@ class LanTcpTransport(
             timeoutMs = timeoutMs.toInt().coerceAtLeast(500),
             trustPolicy = trustPolicy,
             socketFactory = socketFactory,
-        )
+        ).withLifecycle("LAN Wi-Fi (TLS)")
     }
 
     /**
@@ -501,7 +501,7 @@ class LanHostHandle internal constructor(
             transportType = BootstrapCandidateType.LAN_IPV4_TCP,
             localCertFingerprintSha256 = identity.fingerprintSha256,
             capturedPeerFp = capturedPeerFp,
-        )
+        ).withLifecycle("LAN Wi-Fi (TLS)")
     }
 
     override fun close() {

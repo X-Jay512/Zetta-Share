@@ -47,6 +47,8 @@ import com.xjay512.zettashare.platform.PermissionHelper
 import com.xjay512.zettashare.qr.QrCodeEngine
 import com.xjay512.zettashare.transfer.SessionUiState
 import com.xjay512.zettashare.transfer.ZettaShareSessionController
+import dev.offlineshare.transport.TransportPreference
+import dev.offlineshare.transport.TransportRequirement
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -68,10 +70,23 @@ fun SendScreen(
     var showScanner by remember { mutableStateOf(false) }
     var hasCameraPerm by remember { mutableStateOf(PermissionHelper.hasCameraPermission(context)) }
     var hasLocalNetPerm by remember { mutableStateOf(PermissionHelper.hasLocalNetworkPermission(context)) }
+    var hasNearbyWifiPerm by remember { mutableStateOf(PermissionHelper.hasNearbyWifiPermission(context)) }
+    var envBlockers by remember {
+        mutableStateOf(
+            controller.checkEnvironmentRequirements().filterNot { it is TransportRequirement.Permission },
+        )
+    }
     var manualIp by remember { mutableStateOf("") }
     var manualPort by remember { mutableStateOf("") }
     var cameraError by remember { mutableStateOf<String?>(null) }
     val thumbCache = remember { ThumbnailCache() }
+
+    fun refreshRequirements() {
+        hasLocalNetPerm = PermissionHelper.hasLocalNetworkPermission(context)
+        hasNearbyWifiPerm = PermissionHelper.hasNearbyWifiPermission(context)
+        envBlockers = controller.checkEnvironmentRequirements().filterNot { it is TransportRequirement.Permission }
+        if (hasLocalNetPerm) controller.startLanDiscovery()
+    }
 
     val mediaLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(),
@@ -106,11 +121,10 @@ fun SendScreen(
         if (granted) showScanner = true
     }
 
-    val localNetPermLauncher = rememberLauncherForActivityResult(
+    val runtimePermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        hasLocalNetPerm = granted
-        if (granted) controller.startLanDiscovery()
+    ) { _ ->
+        refreshRequirements()
     }
 
     LaunchedEffect(hasLocalNetPerm) {
@@ -147,10 +161,26 @@ fun SendScreen(
                 rationale = stringResource(R.string.rationale_local_network),
                 onRequest = {
                     PermissionHelper.localNetworkPermissionNameOrNull()?.let {
-                        localNetPermLauncher.launch(it)
+                        runtimePermLauncher.launch(it)
                     }
                 },
                 onOpenSettings = { PermissionHelper.openAppSettings(context) },
+            )
+        }
+
+        if (!hasNearbyWifiPerm) {
+            PermissionRationaleCard(
+                rationale = stringResource(R.string.rationale_nearby_wifi),
+                onRequest = { runtimePermLauncher.launch(PermissionHelper.nearbyWifiPermissionName()) },
+                onOpenSettings = { PermissionHelper.openAppSettings(context) },
+            )
+        }
+
+        if (envBlockers.isNotEmpty() && sessionState is SessionUiState.Idle) {
+            RequirementFixCards(
+                requirements = envBlockers,
+                onRetry = { refreshRequirements() },
+                onRequestPermission = { perm -> runtimePermLauncher.launch(perm) },
             )
         }
 
@@ -211,8 +241,14 @@ fun SendScreen(
             state = sessionState,
             onRespondSas = controller::respondToSas,
             onRespondOffer = controller::respondToOffer,
+            onRespondManualWifiJoin = controller::respondToManualWifiJoin,
+            onRequestPermission = { perm -> runtimePermLauncher.launch(perm) },
+            onPreferWifiDirect = { controller.setTransportPreference(TransportPreference.WIFI_DIRECT_ONLY) },
             onCancel = controller::cancelActiveSession,
-            onResetToIdle = controller::cancelActiveSession,
+            onResetToIdle = {
+                refreshRequirements()
+                controller.cancelActiveSession()
+            },
         )
 
         val hostingQr = (sessionState as? SessionUiState.Hosting)?.qr
@@ -224,7 +260,10 @@ fun SendScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text("Reverse QR — Receiver scans this", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        text = "Reverse QR — ${hostingQr.transportSummary}",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
                     Image(
                         bitmap = qrBitmap,
                         contentDescription = "Reverse pairing QR code",
@@ -235,6 +274,16 @@ fun SendScreen(
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = FontFamily.Monospace,
                     )
+                    OutlinedButton(onClick = { controller.cancelActiveSession() }) {
+                        Text(stringResource(R.string.action_cancel))
+                    }
+                }
+            }
+        } else if (sessionState is SessionUiState.Hosting) {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stringResource(R.string.preparing_host_links), style = MaterialTheme.typography.bodyMedium)
+                    androidx.compose.material3.LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     OutlinedButton(onClick = { controller.cancelActiveSession() }) {
                         Text(stringResource(R.string.action_cancel))
                     }

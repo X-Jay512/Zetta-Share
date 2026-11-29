@@ -17,6 +17,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -40,6 +41,7 @@ import com.xjay512.zettashare.platform.PermissionHelper
 import com.xjay512.zettashare.qr.QrCodeEngine
 import com.xjay512.zettashare.transfer.SessionUiState
 import com.xjay512.zettashare.transfer.ZettaShareSessionController
+import dev.offlineshare.transport.TransportPreference
 
 @Composable
 fun ReceiveScreen(
@@ -53,21 +55,25 @@ fun ReceiveScreen(
     val sessionState by controller.sessionState.collectAsStateWithLifecycle()
 
     var hasLocalNetPerm by remember { mutableStateOf(PermissionHelper.hasLocalNetworkPermission(context)) }
+    var hasNearbyWifiPerm by remember { mutableStateOf(PermissionHelper.hasNearbyWifiPermission(context)) }
     var hasLegacyWritePerm by remember { mutableStateOf(PermissionHelper.hasLegacyStorageWritePermission(context)) }
     var hasCameraPerm by remember { mutableStateOf(PermissionHelper.hasCameraPermission(context)) }
     var showReverseScanner by remember { mutableStateOf(false) }
     var showWebModeDialog by remember { mutableStateOf(false) }
 
-    val localNetLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        hasLocalNetPerm = granted
+    fun refreshPermsAndHost(restartHost: Boolean = false) {
+        hasLocalNetPerm = PermissionHelper.hasLocalNetworkPermission(context)
+        hasNearbyWifiPerm = PermissionHelper.hasNearbyWifiPermission(context)
+        hasLegacyWritePerm = PermissionHelper.hasLegacyStorageWritePermission(context)
+        if (restartHost && initialScannedQr == null && !showReverseScanner && hasLocalNetPerm) {
+            controller.startReceiveHosting(useAppLinkFormat)
+        }
     }
 
-    val writePermLauncher = rememberLauncherForActivityResult(
+    val runtimePermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        hasLegacyWritePerm = granted
+        refreshPermsAndHost(restartHost = granted)
     }
 
     val cameraLauncher = rememberLauncherForActivityResult(
@@ -112,9 +118,17 @@ fun ReceiveScreen(
                 rationale = stringResource(R.string.rationale_local_network),
                 onRequest = {
                     PermissionHelper.localNetworkPermissionNameOrNull()?.let {
-                        localNetLauncher.launch(it)
+                        runtimePermLauncher.launch(it)
                     }
                 },
+                onOpenSettings = { PermissionHelper.openAppSettings(context) },
+            )
+        }
+
+        if (!hasNearbyWifiPerm) {
+            PermissionRationaleCard(
+                rationale = stringResource(R.string.rationale_nearby_wifi),
+                onRequest = { runtimePermLauncher.launch(PermissionHelper.nearbyWifiPermissionName()) },
                 onOpenSettings = { PermissionHelper.openAppSettings(context) },
             )
         }
@@ -124,7 +138,7 @@ fun ReceiveScreen(
                 rationale = stringResource(R.string.rationale_storage_legacy),
                 onRequest = {
                     PermissionHelper.legacyWritePermissionNameOrNull()?.let {
-                        writePermLauncher.launch(it)
+                        runtimePermLauncher.launch(it)
                     }
                 },
                 onOpenSettings = { PermissionHelper.openAppSettings(context) },
@@ -157,13 +171,22 @@ fun ReceiveScreen(
             ) {
                 Text(stringResource(R.string.action_cancel))
             }
-        } else {
-            val hostingQr = (sessionState as? SessionUiState.Hosting)?.qr
+        } else if (sessionState is SessionUiState.Hosting) {
+            val hostingQr = (sessionState as SessionUiState.Hosting).qr
             if (hostingQr != null) {
-                if (hostingQr.missingRequirements.isNotEmpty()) {
+                val filteredReqs = if (!hasNearbyWifiPerm) {
+                    hostingQr.missingRequirements.filterNot {
+                        it is dev.offlineshare.transport.TransportRequirement.Permission &&
+                            it.androidPermission == PermissionHelper.nearbyWifiPermissionName()
+                    }
+                } else {
+                    hostingQr.missingRequirements
+                }
+                if (filteredReqs.isNotEmpty()) {
                     RequirementFixCards(
-                        requirements = hostingQr.missingRequirements,
-                        onRetry = { controller.startReceiveHosting(useAppLinkFormat) },
+                        requirements = filteredReqs,
+                        onRetry = { refreshPermsAndHost(restartHost = true) },
+                        onRequestPermission = { perm -> runtimePermLauncher.launch(perm) },
                     )
                 }
                 val qrBitmap = remember(hostingQr.qrText) { QrCodeEngine.generateQrBitmap(hostingQr.qrText) }
@@ -179,7 +202,7 @@ fun ReceiveScreen(
                             modifier = Modifier.size(250.dp),
                         )
                         Text(
-                            text = "LAN TCP (TLS) • ${hostingQr.endpointLabel}",
+                            text = "${hostingQr.transportSummary} • ${hostingQr.endpointLabel}",
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontFamily.Monospace,
                         )
@@ -190,7 +213,7 @@ fun ReceiveScreen(
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(
-                                onClick = { controller.startReceiveHosting(useAppLinkFormat) },
+                                onClick = { refreshPermsAndHost(restartHost = true) },
                             ) {
                                 Text(stringResource(R.string.action_refresh))
                             }
@@ -210,23 +233,28 @@ fun ReceiveScreen(
                         }
                     }
                 }
+            } else {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(stringResource(R.string.preparing_host_links), style = MaterialTheme.typography.bodyMedium)
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        OutlinedButton(onClick = { controller.cancelActiveSession(); onBack() }) {
+                            Text(stringResource(R.string.action_cancel))
+                        }
+                    }
+                }
             }
-        }
-
-        val failedState = sessionState as? SessionUiState.Failed
-        if (failedState != null && failedState.missingRequirements.isNotEmpty()) {
-            RequirementFixCards(
-                requirements = failedState.missingRequirements,
-                onRetry = { controller.startReceiveHosting(useAppLinkFormat) },
-            )
         }
 
         SessionStateOverlay(
             state = sessionState,
             onRespondSas = controller::respondToSas,
             onRespondOffer = controller::respondToOffer,
+            onRespondManualWifiJoin = controller::respondToManualWifiJoin,
+            onRequestPermission = { perm -> runtimePermLauncher.launch(perm) },
+            onPreferWifiDirect = { controller.setTransportPreference(TransportPreference.WIFI_DIRECT_ONLY) },
             onCancel = controller::cancelActiveSession,
-            onResetToIdle = { controller.startReceiveHosting(useAppLinkFormat) },
+            onResetToIdle = { refreshPermsAndHost(restartHost = true) },
         )
 
         Spacer(modifier = Modifier.height(4.dp))

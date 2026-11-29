@@ -1,8 +1,9 @@
 package com.xjay512.zettashare.ui
 
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
-import android.provider.Settings
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -49,6 +50,7 @@ import com.xjay512.zettashare.R
 import com.xjay512.zettashare.media.PickedFile
 import com.xjay512.zettashare.media.ThumbnailCache
 import com.xjay512.zettashare.platform.PermissionHelper
+import com.xjay512.zettashare.transfer.PendingManualWifiJoinUi
 import com.xjay512.zettashare.transfer.PendingOfferUi
 import com.xjay512.zettashare.transfer.PendingSasUi
 import com.xjay512.zettashare.transfer.SessionUiState
@@ -164,67 +166,89 @@ fun PermissionRationaleCard(
 fun RequirementFixCards(
     requirements: List<TransportRequirement>,
     onRetry: () -> Unit,
+    onRequestPermission: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         for (req in requirements.distinct()) {
             when (req) {
-                is TransportRequirement.ActiveVpnConflict -> {
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                        ),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp).fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = stringResource(R.string.vpn_warning),
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.weight(1f),
-                            )
-                            TextButton(onClick = { openNetworkSettings(context, Settings.ACTION_VPN_SETTINGS) }) {
-                                Text(stringResource(R.string.open_settings))
-                            }
-                        }
-                    }
-                }
-                is TransportRequirement.WifiDisabled -> {
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.errorContainer,
-                        ),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp).fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = stringResource(R.string.wifi_off_warning),
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(onClick = { openNetworkSettings(context, Settings.ACTION_WIFI_SETTINGS) }) {
-                                    Text(stringResource(R.string.open_settings))
-                                }
-                                OutlinedButton(onClick = onRetry) {
-                                    Text(stringResource(R.string.action_refresh))
-                                }
-                            }
-                        }
-                    }
-                }
+                is TransportRequirement.ActiveVpnConflict -> ActionFixCard(
+                    message = stringResource(R.string.vpn_warning),
+                    primaryActionLabel = stringResource(R.string.open_vpn),
+                    onPrimaryAction = { PermissionHelper.openVpnSettings(context) },
+                    secondaryActionLabel = stringResource(R.string.action_refresh),
+                    onSecondaryAction = onRetry,
+                    isError = false,
+                )
+                is TransportRequirement.WifiDisabled -> ActionFixCard(
+                    message = stringResource(R.string.wifi_off_warning),
+                    primaryActionLabel = stringResource(R.string.open_wifi),
+                    onPrimaryAction = { PermissionHelper.openWifiPanelOrSettings(context) },
+                    secondaryActionLabel = stringResource(R.string.action_refresh),
+                    onSecondaryAction = onRetry,
+                    isError = true,
+                )
+                is TransportRequirement.LocationToggleDisabled -> ActionFixCard(
+                    message = stringResource(R.string.location_off_warning),
+                    primaryActionLabel = stringResource(R.string.open_location),
+                    onPrimaryAction = { PermissionHelper.openLocationSettings(context) },
+                    secondaryActionLabel = stringResource(R.string.action_refresh),
+                    onSecondaryAction = onRetry,
+                    isError = true,
+                )
+                is TransportRequirement.HotspotConflict -> ActionFixCard(
+                    message = stringResource(R.string.hotspot_conflict_warning),
+                    primaryActionLabel = stringResource(R.string.open_hotspot),
+                    onPrimaryAction = { PermissionHelper.openHotspotSettings(context) },
+                    secondaryActionLabel = stringResource(R.string.action_refresh),
+                    onSecondaryAction = onRetry,
+                    isError = true,
+                )
                 is TransportRequirement.Permission -> {
+                    val rationale = if (req.androidPermission == Manifest.permission.ACCESS_LOCAL_NETWORK) {
+                        stringResource(R.string.rationale_local_network)
+                    } else {
+                        stringResource(R.string.rationale_nearby_wifi)
+                    }
                     PermissionRationaleCard(
-                        rationale = stringResource(R.string.rationale_local_network),
-                        onRequest = onRetry,
+                        rationale = rationale,
+                        onRequest = { onRequestPermission?.invoke(req.androidPermission) ?: onRetry() },
                         onOpenSettings = { PermissionHelper.openAppSettings(context) },
                     )
                 }
-                else -> Unit
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActionFixCard(
+    message: String,
+    primaryActionLabel: String,
+    onPrimaryAction: () -> Unit,
+    secondaryActionLabel: String,
+    onSecondaryAction: () -> Unit,
+    isError: Boolean,
+) {
+    val containerColor = if (isError) {
+        MaterialTheme.colorScheme.errorContainer
+    } else {
+        MaterialTheme.colorScheme.tertiaryContainer
+    }
+    Card(colors = CardDefaults.cardColors(containerColor = containerColor)) {
+        Column(
+            modifier = Modifier.padding(14.dp).fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(text = message, style = MaterialTheme.typography.bodySmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onPrimaryAction) {
+                    Text(primaryActionLabel)
+                }
+                OutlinedButton(onClick = onSecondaryAction) {
+                    Text(secondaryActionLabel)
+                }
             }
         }
     }
@@ -235,10 +259,18 @@ fun SessionStateOverlay(
     state: SessionUiState,
     onRespondSas: (Boolean) -> Unit,
     onRespondOffer: (Boolean) -> Unit,
+    onRespondManualWifiJoin: (Boolean) -> Unit = {},
+    onRequestPermission: ((String) -> Unit)? = null,
+    onPreferWifiDirect: (() -> Unit)? = null,
     onCancel: () -> Unit,
     onResetToIdle: () -> Unit,
 ) {
     when (state) {
+        is SessionUiState.AwaitingManualWifiJoin -> ManualWifiJoinDialog(
+            prompt = state.prompt,
+            onConfirm = { onRespondManualWifiJoin(true) },
+            onCancel = { onRespondManualWifiJoin(false) },
+        )
         is SessionUiState.AwaitingSasConfirm -> SasConfirmDialog(
             sas = state.sas,
             onAccept = { onRespondSas(true) },
@@ -251,7 +283,10 @@ fun SessionStateOverlay(
         )
         is SessionUiState.Connecting -> Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Connecting via TLS...", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    text = state.stageLabel?.let { "Connecting via $it..." } ?: "Connecting securely...",
+                    style = MaterialTheme.typography.titleMedium,
+                )
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 OutlinedButton(onClick = onCancel) {
                     Text(stringResource(R.string.action_cancel))
@@ -349,6 +384,11 @@ fun SessionStateOverlay(
                         text = stringResource(R.string.slow_lan_suggestion),
                         style = MaterialTheme.typography.bodySmall,
                     )
+                    if (onPreferWifiDirect != null) {
+                        OutlinedButton(onClick = onPreferWifiDirect, modifier = Modifier.fillMaxWidth()) {
+                            Text(stringResource(R.string.use_wifi_direct_next))
+                        }
+                    }
                 }
                 Button(onClick = onResetToIdle, modifier = Modifier.fillMaxWidth()) {
                     Text("OK")
@@ -361,6 +401,13 @@ fun SessionStateOverlay(
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(text = state.message, style = MaterialTheme.typography.bodyMedium)
+                if (state.missingRequirements.isNotEmpty()) {
+                    RequirementFixCards(
+                        requirements = state.missingRequirements,
+                        onRetry = onResetToIdle,
+                        onRequestPermission = onRequestPermission,
+                    )
+                }
                 if (state.logs.isNotEmpty()) {
                     Text(
                         text = state.logs.joinToString("\n") {
@@ -377,6 +424,62 @@ fun SessionStateOverlay(
         }
         else -> Unit
     }
+}
+
+@Composable
+private fun ManualWifiJoinDialog(
+    prompt: PendingManualWifiJoinUi,
+    onConfirm: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val context = LocalContext.current
+    var copied by remember(prompt.passphrase) { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = { Text(stringResource(R.string.manual_wifi_join_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(stringResource(R.string.manual_wifi_join_body), style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    text = "SSID: ${prompt.ssid}",
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                    fontFamily = FontFamily.Monospace,
+                )
+                Text(
+                    text = "Passphrase: ${prompt.passphrase}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontFamily = FontFamily.Monospace,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("Zetta Share Wi-Fi", prompt.passphrase))
+                            copied = true
+                        },
+                    ) {
+                        Text(
+                            if (copied) {
+                                stringResource(R.string.copied_passphrase)
+                            } else {
+                                stringResource(R.string.copy_passphrase)
+                            },
+                        )
+                    }
+                    OutlinedButton(onClick = { PermissionHelper.openWifiPanelOrSettings(context) }) {
+                        Text(stringResource(R.string.open_wifi))
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onConfirm) { Text(stringResource(R.string.action_continue)) }
+        },
+        dismissButton = {
+            OutlinedButton(onClick = onCancel) { Text(stringResource(R.string.action_cancel)) }
+        },
+    )
 }
 
 @Composable
@@ -448,9 +551,4 @@ private fun OfferConfirmDialog(
             OutlinedButton(onClick = onReject) { Text(stringResource(R.string.action_reject)) }
         },
     )
-}
-
-private fun openNetworkSettings(context: Context, action: String) {
-    val intent = Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    runCatching { context.startActivity(intent) }
 }
